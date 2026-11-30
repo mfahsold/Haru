@@ -183,9 +183,18 @@ Thread.detachNewThread {
         exit(3)
     }
 }
-guard let (kind, payload) = conn.readMessage() else { fail("server closed") }
+guard var (kind, payload) = conn.readMessage() else { fail("server closed") }
 handshake.signal()
-if kind == Message.error.rawValue { fail("server: \(decodeJSON(payload)["message"] ?? "error")") }
+// A gated server may announce the power verdict before HELLO.
+while kind != Message.hello.rawValue {
+    if kind == Message.grant.rawValue {
+        FileHandle.standardError.write(("gate: " + grantLine(decodeJSON(payload)) + "\n").data(using: .utf8)!)
+    } else if kind == Message.error.rawValue {
+        fail("server: \(decodeJSON(payload)["message"] ?? "error")")
+    }
+    guard let next = conn.readMessage() else { fail("server closed") }
+    (kind, payload) = next
+}
 let hello = decodeJSON(payload)
 let frameSamples = hello["frame_samples"] as! Int
 let stepMs = hello["step_ms"] as! Double
@@ -206,6 +215,8 @@ Thread.detachNewThread {
             view.append(String(decoding: payload, as: UTF8.self))
         } else if kind == Message.transcript.rawValue {
             view.setUser(String(decoding: payload, as: UTF8.self))
+        } else if kind == Message.grant.rawValue {
+            view.setStatus(grantLine(decodeJSON(payload)))
         } else if kind == Message.error.rawValue {
             let body = decodeJSON(payload)
             if body["reason"] as? String == "power" {
@@ -218,6 +229,19 @@ Thread.detachNewThread {
         }
     }
     done.signal()
+}
+
+/// One line for the power gate's voice verdict, shown as the status line.
+func grantLine(_ note: [String: Any]) -> String {
+    switch note["state"] as? String {
+    case "granted":
+        let minutes = max(1, ((note["seconds_left"] as? Int) ?? 0) / 60)
+        return "\u{2600} Sonne: " + String(minutes) + " min Freigabe"
+    case "refused", "revoked":
+        return "\u{26a0} Gate: " + (note["reason"] as? String ?? "kein \"\u{00dc}berschuss\"")
+    default:
+        return "Gate: \(note["state"] ?? "?")"
+    }
 }
 
 /// An audible end, whenever the power gate revokes the session mid

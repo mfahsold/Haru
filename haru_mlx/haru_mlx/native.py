@@ -19,6 +19,9 @@ byte, a little-endian u32 payload length, then the payload:
         0x15 READY    JSON: seq (the PREPARE it answers, from 1), ok, message
         0x16 TRANSCRIPT  UTF-8 text: the user's last utterance, transcribed by
                       a local ASR model on a side thread
+        0x17 GRANT      JSON, at voice-session milestones (gate mode only):
+                      {state: granted|refused|revoked, seconds_left, reason,
+                      model} — what the power gate decided, shown as it happens
     client -> server
         0x03 PREPARE  JSON, any number before START: the same fields as START
         0x02 START    JSON, once: any of "card" + "language" (rendered with the
@@ -70,7 +73,7 @@ logger = logging.getLogger("haru_mlx.native")
 
 CLIENT_SAMPLE_RATE = 48_000
 AUDIO, START, PREPARE, UTTERANCE = 0x01, 0x02, 0x03, 0x04
-HELLO, FRAME, TEXT, ASSETS, ERROR, READY, TRANSCRIPT = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16
+HELLO, FRAME, TEXT, ASSETS, ERROR, READY, TRANSCRIPT, GRANT = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17
 REFERENCE_MIN_SECONDS = 3.0
 PRESET_LABELS = {"chat": "Default"}
 # What the model "says" when the power gate takes the session back. The
@@ -368,9 +371,13 @@ class NativeServer:
             loop = asyncio.get_running_loop()
             ok, reason = await loop.run_in_executor(None, self.gate.start)
             if not ok:
+                await send_json(GRANT, {"state": "refused", "reason": reason})
                 await send_json(ERROR, {"message": "power gate: " + reason,
                                         "reason": "power"})
                 return
+            await send_json(GRANT, {"state": "granted",
+                                    "seconds_left": int(self.gate.seconds_left),
+                                    "model": self.gate.model})
 
             async def keepalive() -> None:
                 """Renew well inside the grant; any 'no' ends the conversation."""
@@ -378,10 +385,20 @@ class NativeServer:
                 while not revoked.is_set():
                     await asyncio.sleep(renew_s)
                     ok, reason = await loop.run_in_executor(None, self.gate.renew)
+                    if ok:
+                        try:
+                            await send_json(GRANT, {"state": "granted",
+                                                    "seconds_left": int(self.gate.seconds_left),
+                                                    "model": self.gate.model})
+                        except (ConnectionError, asyncio.IncompleteReadError):
+                            revoked.set()  # client left; the grant ends elsewhere
+                            return
                     if not ok:
                         logger.info("gate: revoked (%s)", reason)
                         revoked.set()
                         try:
+                            await send_json(GRANT, {"state": "revoked",
+                                                    "reason": str(reason)})
                             await send(TEXT, GATE_FAREWELL.encode("utf-8"))
                             await send_json(ERROR, {"message": str(reason),
                                                     "reason": "power"})

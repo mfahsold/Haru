@@ -523,8 +523,10 @@ struct ConversationView: View {
                 Button(t("action.end")) { model.stopConversation() }
                     .buttonStyle(HaruButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                Circle().fill(Theme.success).frame(width: 8, height: 8)
-                Text(t("status.live")).font(.system(size: 13)).foregroundStyle(Theme.muted)
+                Circle().fill(model.grantNote.isEmpty ? Theme.success : Theme.warning)
+                    .frame(width: 8, height: 8)
+                Text(model.grantNote.isEmpty ? t("status.live") : model.grantNote)
+                    .font(.system(size: 13)).foregroundStyle(Theme.muted).lineLimit(1)
                 Spacer()
                 Masthead(compact: true)
             }

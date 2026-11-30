@@ -122,6 +122,7 @@ final class AppModel: ObservableObject {
 
     // Conversation
     @Published var transcript = ""
+    @Published var grantNote = ""  // what the power gate last said, if gated
     @Published var latencyMs: Double?
     @Published var underruns = 0
     @Published var caughtUpMs = 0.0
@@ -237,6 +238,9 @@ final class AppModel: ObservableObject {
                 case Message.ready.rawValue:
                     let reply = decodeJSON(payload)
                     DispatchQueue.main.async { self.prepared(reply) }
+                case Message.grant.rawValue:
+                    let note = decodeJSON(payload)
+                    DispatchQueue.main.async { self.applyGrant(note) }
                 case Message.error.rawValue:
                     let message = decodeJSON(payload)["message"] as? String ?? t("error.title")
                     DispatchQueue.main.async { self.endConversation(error: message) }
@@ -496,6 +500,7 @@ final class AppModel: ObservableObject {
         plan = (input, output, marginMs)
         phase = .starting
         transcript = ""
+        grantNote = ""
         latencyMs = nil
         conn.sendJSON(.start, request)
     }
@@ -544,6 +549,9 @@ final class AppModel: ObservableObject {
             if kind == Message.frame.rawValue {
                 let f = decodeFrame(payload)
                 audio.receive(index: f.index, pcm: f.pcm, step: f.stepSeconds)
+            } else if kind == Message.grant.rawValue {
+                let note = decodeJSON(payload)
+                DispatchQueue.main.async { self.applyGrant(note) }
             } else if kind == Message.text.rawValue, let text = String(bytes: payload, encoding: .utf8) {
                 // Heard once its frame has waited out the margin and left the device.
                 let heardAt = now() + audio.marginMs / 1000 + audio.outLatency
@@ -553,6 +561,20 @@ final class AppModel: ObservableObject {
             }
         }
         DispatchQueue.main.async { if self.phase == .talking { self.stopConversation() } }
+    }
+
+    private func applyGrant(_ note: [String: Any]) {
+        switch note["state"] as? String {
+        case "granted":
+            let minutes = max(1, ((note["seconds_left"] as? Int) ?? 0) / 60)
+            grantNote = t("grant.ok", ["minutes": String(minutes)])
+        case "refused":
+            grantNote = t("grant.refused", ["reason": note["reason"] as? String ?? ""])
+        case "revoked":
+            grantNote = t("grant.revoked", ["reason": note["reason"] as? String ?? ""])
+        default:
+            grantNote = ""
+        }
     }
 
     func stopConversation() {
