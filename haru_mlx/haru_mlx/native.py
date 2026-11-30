@@ -118,16 +118,27 @@ class Transcriber:
     goes on; the next call restarts it.
     """
 
-    def __init__(self, repo: str = PARAKEET_REPO) -> None:
+    def __init__(self, repo: str = PARAKEET_REPO, language: str = "") -> None:
         self._lock = threading.Lock()
         self._proc = None
+        self._language = language
 
     def _spawn(self) -> bool:
+        python = os.environ.get("HARU_ASR_PYTHON", sys.executable)
+        env = dict(os.environ)
+        if self._language:
+            env.setdefault("HARU_ASR_LANG", self._language)
+        if python != sys.executable:
+            # a foreign interpreter (e.g. one with mlx-audio installed) still
+            # needs to find this package
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            env["PYTHONPATH"] = os.pathsep.join(
+                filter(None, [root, env.get("PYTHONPATH", "")]))
         try:
             self._proc = subprocess.Popen(
-                [sys.executable, "-m", "haru_mlx.asr_worker"],
+                [python, "-m", "haru_mlx.asr_worker"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env=env,
             )
             ready = self._proc.stdout.readline()
             if ready and json.loads(ready).get("ok"):
@@ -218,7 +229,7 @@ class NativeServer:
         # avoids two parakeet runs competing for GPU memory.
         self._asr_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="haru-asr")
-        self._transcriber = Transcriber()
+        self._transcriber = Transcriber(language=self.language)
 
     def measure_step(self) -> None:
         """Time a frame at the live cadence (on the MLX thread, after loading).

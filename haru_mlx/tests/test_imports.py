@@ -12,6 +12,11 @@ FORBIDDEN = {"torch", "transformers", "mlx_lm", "haru"}
 ALLOWED = {
     "mlx", "numpy", "tokenizers", "huggingface_hub", "scipy", "soundfile",
 }
+# The ASR worker is a helper process, not part of the conversation's import
+# graph: it may load an STT stack the main venv never declares (parakeet by
+# default, mlx-audio for the multilingual backend, possibly from a different
+# interpreter via HARU_ASR_PYTHON). Its third-party surface is policed here.
+ALLOWED_ASR_HELPER = {"numpy", "mlx", "parakeet_mlx", "mlx_audio"}
 # Modules that must import without MLX (they are what the MLX-free tests use).
 PURE = ["", "audio", "backends", "config", "frames", "hub", "lm_config", "prompt", "sampling", "weights", "worker"]
 
@@ -32,7 +37,8 @@ def test_only_declared_dependencies_are_used():
     for path in files:
         third_party = {name for name in module_names(path) if name not in sys.stdlib_module_names}
         assert not third_party & FORBIDDEN, f"{path.name} imports {sorted(third_party & FORBIDDEN)}"
-        assert third_party <= ALLOWED, f"{path.name} imports undeclared {sorted(third_party - ALLOWED)}"
+        allowed = ALLOWED_ASR_HELPER if path.name == "asr_worker.py" else ALLOWED
+        assert third_party <= allowed, f"{path.name} imports undeclared {sorted(third_party - allowed)}"
 
 
 @pytest.mark.parametrize("module", PURE)

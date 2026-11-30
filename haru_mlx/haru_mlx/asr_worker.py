@@ -27,7 +27,21 @@ import sys
 
 SAMPLE_RATE = 48_000
 TARGET_RATE = 16_000
-REPO = "mlx-community/parakeet-tdt-0.6b-v3"
+import os
+
+# Backend selection lives in the environment, not in a dependency tree:
+# parakeet (default) is the English-tuned 0.6B this repo shipped with;
+# qwen3 is the multilingual 1.7B (30+ languages, "de" included) reached
+# through mlx-audio -- any interpreter that has mlx_audio installed,
+# pointed at with HARU_ASR_PYTHON on the spawn side.
+BACKEND = os.environ.get("HARU_ASR_BACKEND", "parakeet")
+DEFAULT_REPOS = {
+    "parakeet": "mlx-community/parakeet-tdt-0.6b-v3",
+    "qwen3": "mlx-community/Qwen3-ASR-1.7B-8bit",
+}
+REPO = os.environ.get("HARU_ASR_REPO") or DEFAULT_REPOS.get(
+    BACKEND, DEFAULT_REPOS["parakeet"])
+LANGUAGE = os.environ.get("HARU_ASR_LANG", "").strip()
 
 
 def read_exactly(stream, count):
@@ -62,14 +76,34 @@ def set_qos(cls=0x19):  # QOS_CLASS_UTILITY: Haru's frame loop outranks us
         pass
 
 
-def main(argv=None):
-    set_qos()
-    import numpy as np
+def transcriber():
+    """One callable float32-48k -> text, chosen by HARU_ASR_BACKEND."""
+    if BACKEND == "qwen3":
+        from mlx_audio.stt import load
+        model = load(REPO)
+        language = LANGUAGE or None
+
+        def say(pcm):
+            audio = downsample(pcm, TARGET_RATE).astype("float32")
+            return model.generate([audio], language=language)[0].text
+        return say
+
     from parakeet_mlx import from_pretrained
     from parakeet_mlx.audio import get_logmel
     import mlx.core as mx
-
     model = from_pretrained(REPO)
+
+    def say(pcm):
+        audio = downsample(pcm, model.preprocessor_config.hop_length)
+        mel = get_logmel(mx.array(audio), model.preprocessor_config)
+        return model.generate(mel)[0].text
+    return say
+
+
+def main(argv=None):
+    set_qos()
+    import numpy as np
+    say = transcriber()
     sys.stdout.write(json.dumps({"ok": True}) + "\n")
     sys.stdout.flush()
 
@@ -85,10 +119,7 @@ def main(argv=None):
             return 0
         pcm = np.frombuffer(raw, dtype="<f4")
         try:
-            audio = downsample(pcm, model.preprocessor_config.hop_length)
-            mel = get_logmel(mx.array(audio), model.preprocessor_config)
-            result = model.generate(mel)[0]
-            text = (result.text or "").strip()
+            text = (say(pcm) or "").strip()
         except Exception as error:  # never take the conversation down with us
             sys.stderr.write("asr_worker: %r\n" % (error,))
             text = ""
