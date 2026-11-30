@@ -516,8 +516,12 @@ class NativeServer:
                 self.gate.end()
             task.cancel()
             worker.expect(None)
-            # Stop accepting new transcriptions; in-flight ones finish on their own.
-            self._asr_executor.shutdown(wait=False, cancel_futures=True)
+            # This conversation stops submitting transcriptions with its read
+            # loop; the executor is server-wide and must survive the client
+            # (a per-conversation shutdown() would strand every later
+            # session: "cannot schedule new futures after shutdown"). An
+            # in-flight transcript closes over this connection's writer, so
+            # it hits the ConnectionError guard above, never the next client.
             if steps:
                 ms = 1000 * np.array(steps)
                 logger.info(
@@ -589,6 +593,11 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(run())
     except KeyboardInterrupt:
         pass
+    finally:
+        # The process-level home of the ASR executor's shutdown: the warm()
+        # worker thread and any last transcription are done or dropped here,
+        # not when one client leaves (see _serve's finally).
+        server._asr_executor.shutdown(wait=False)
 
 
 if __name__ == "__main__":
