@@ -11,3 +11,8 @@ build/
 # Voice clips are not distributed: users bring their own (see README).
 haru/haru/assets/voices/
 haru_mlx/haru_mlx/assets/voices/
+
+# local runs and private audio (never commit recordings)
+haru-server.log
+haru.sock
+audio/

@@ -1,0 +1,100 @@
+"""Stand-alone ASR worker: one process so Parakeet cannot freeze the frame loop.
+
+Running Parakeet inside haru_mlx.native looked free and was not: its
+generate loop evaluates MLX arrays under the GIL, and the Haru worker thread
+starved — measured as a 13 s stall in the middle of a live conversation
+(2026-11-30, this host). In its own process the audio pipeline keeps its
+CPU and Metal schedules to itself; a slow transcription can only make the
+transcript late, never the audio stutter.
+
+Protocol on stdin/stdout, one job at a time (the caller holds the lock):
+
+    in   u32 LE byte length, then that many little-endian float32 mono
+         samples at 48 kHz
+    out  one JSON line: {"text": "..."}; the first line after startup is
+         {"ok": true} once the model is loaded
+
+Started by haru_mlx.native.Transcriber; runnable by hand for debugging:
+
+    python -m haru_mlx.asr_worker <utterance.raw
+"""
+
+from __future__ import annotations
+
+import json
+import struct
+import sys
+
+SAMPLE_RATE = 48_000
+TARGET_RATE = 16_000
+REPO = "mlx-community/parakeet-tdt-0.6b-v3"
+
+
+def read_exactly(stream, count):
+    buf = b""
+    while len(buf) < count:
+        chunk = stream.read(count - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def downsample(pcm, model_hop):
+    """48 kHz -> 16 kHz by linear interpolation (matches the old in-process path)."""
+    import numpy as np
+    n_out = max(model_hop, int(round(len(pcm) * TARGET_RATE / SAMPLE_RATE)))
+    pos = np.linspace(0.0, max(0, len(pcm) - 1), n_out)
+    i0 = np.floor(pos).astype(np.int64)
+    i1 = np.minimum(i0 + 1, len(pcm) - 1)
+    frac = (pos - i0).astype(np.float32)
+    return pcm[i0] * (1.0 - frac) + pcm[i1] * frac
+
+
+def set_qos(cls=0x19):  # QOS_CLASS_UTILITY: Haru's frame loop outranks us
+    """Lower this process's scheduling class so GPU/CPU work cannot stall
+    the live model. Utility, not background: ASR must still make progress."""
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None)
+        libc.pthread_set_qos_class_self_np(ctypes.c_int(cls), 0)
+    except (OSError, AttributeError):
+        pass
+
+
+def main(argv=None):
+    set_qos()
+    import numpy as np
+    from parakeet_mlx import from_pretrained
+    from parakeet_mlx.audio import get_logmel
+    import mlx.core as mx
+
+    model = from_pretrained(REPO)
+    sys.stdout.write(json.dumps({"ok": True}) + "\n")
+    sys.stdout.flush()
+
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout
+    while True:
+        head = read_exactly(stdin, 4)
+        if head is None:
+            return 0  # the server closed the pipe: exit quietly
+        (length,) = struct.unpack("<I", head)
+        raw = read_exactly(stdin, length)
+        if raw is None:
+            return 0
+        pcm = np.frombuffer(raw, dtype="<f4")
+        try:
+            audio = downsample(pcm, model.preprocessor_config.hop_length)
+            mel = get_logmel(mx.array(audio), model.preprocessor_config)
+            result = model.generate(mel)[0]
+            text = (result.text or "").strip()
+        except Exception as error:  # never take the conversation down with us
+            sys.stderr.write("asr_worker: %r\n" % (error,))
+            text = ""
+        stdout.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
+        stdout.flush()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

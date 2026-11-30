@@ -116,3 +116,15 @@ HARU_MODEL=/path/to/Haru-4B pytest       # + checkpoint coverage and a short con
 
 Most tests run without MLX. [`tests/README.md`](https://github.com/higurashi-ai/Haru/blob/main/haru_mlx/tests/README.md) describes the
 numerical comparison with the PyTorch package and the checks to run on a Mac.
+
+## Power gate (Fluxibri)
+
+Set `GATE_URL` (default: unset = standalone) and the server asks the
+Fluxibri gate for a voice session before it spends a forward pass on the
+prompt, renews every `HARU_GATE_RENEW_S` seconds (default 60), and on any
+`410`/refusal ends the conversation with a spoken goodbye (the CLI client
+voices it via AVSpeechSynthesizer). `HARU_GATE_MODEL` is the alias the
+gate registered as `MODEL_VOICE`. A gate that cannot be reached is a
+"no". ASR runs in its own process (`python -m haru_mlx.asr_worker`) at
+utility QoS so a transcription can never stall the 133 ms frame loop.
+`HARU_ASR_DEBUG=/path.wav` dumps the last untranscribed utterance.

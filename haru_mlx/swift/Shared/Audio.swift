@@ -235,6 +235,15 @@ final class Player {
         os_unfair_lock_unlock(&lock)
     }
 
+    /// Drop queued audio, e.g. when a monologue is cut off.
+    func flush() {
+        os_unfair_lock_lock(&lock)
+        chunks.removeAll()
+        offset = 0
+        pad = 0
+        os_unfair_lock_unlock(&lock)
+    }
+
     func pull(_ out: UnsafeMutableBufferPointer<Float>, dac: Double) {
         let t = now()
         os_unfair_lock_lock(&lock)
@@ -369,6 +378,84 @@ final class DuplexAudio {
     /// DAC time of its first sample). Set before start().
     var inputTap: ((UnsafeBufferPointer<Float>, Double) -> Void)?
     var outputTap: ((UnsafeBufferPointer<Float>, Double) -> Void)?
+    /// Half-duplex turn taking: send nothing while the user is silent, so the
+    /// model cannot talk to itself; while it speaks, the microphone is muted so
+    /// the speakers cannot feed back (this client has no AEC).
+    var halfDuplex = false
+    /// Speech, not the model's noise floor (about 0.001 RMS in the 8-bit build).
+    private let halfDuplexThreshold: Float = 0.005
+    /// The user's own voice, measured on the raw microphone.
+    private let userSpeechThreshold: Float = 0.03
+    enum TurnState { case listening, user, waiting, model }
+    private(set) var turn: TurnState = .listening
+    private var transmitAudio = false
+    private var scheduled = false
+    private var lastUserVoice: Double = 0
+    private var lastModelVoice: Double = 0
+    private var modelTurnStart: Double = 0
+    private let userTail: Double = 1.0
+    private let waitForModel: Double = 3.0
+    private let modelSilence: Double = 0.8
+    private let modelMaxTurn: Double = 15.0
+    /// Below this the user didn't actually speak: drop the buffer and don't
+    /// ask the server to transcribe a chunk of noise.
+    private let userUtteranceMinSeconds: Double = 0.3
+
+    /// User-turn audio for ASR. The audio thread writes ``userCaptureBuffer``
+    /// (capturing = true), resets it on ``.listening → .user``, flushes it on
+    /// ``.waiting → .listening`` into ``userUtteranceQueue``. A separate thread
+    /// pulls each completed turn from the queue and sends it to the server.
+    private let userCaptureLock = NSLock()
+    private var userCapturing = false
+    private var userCaptureBuffer: [Float] = []
+    private var userCaptureStarted: Double = 0
+    private var userUtteranceQueue: [(Int, [Float])] = []
+    /// Rolling window of the last two seconds of true microphone audio. Speech
+    /// detection fires mid-word, so without this the first syllables vanish
+    /// (the 3-second clipped capture that ASR read as empty, 2026-11-30).
+    private var preRoll: [Float] = []
+    private let preRollSamples = Int(2.0 * 48_000)
+    /// Half-duplex: the base model greets itself out of the initial silence.
+    /// Until the user has had one turn, those opening frames are dropped so
+    /// Haru really waits to be spoken to.
+    private(set) var userTurnHappened = false
+    var suppressesModel: Bool { halfDuplex && !userTurnHappened }
+
+    /// Pull the next completed user utterance (48 kHz mono PCM, plus a host
+    /// timestamp in ms), or nil if none are pending. Called from a polling
+    /// thread, not the audio callback.
+    func takePendingUserUtterance() -> (Int, [Float])? {
+        var result: (Int, [Float])?
+        userCaptureLock.lock()
+        if !userUtteranceQueue.isEmpty {
+            result = userUtteranceQueue.removeFirst()
+        }
+        userCaptureLock.unlock()
+        return result
+    }
+
+    private func userCaptureReset(at t: Double) {
+        userCaptureLock.lock()
+        defer { userCaptureLock.unlock() }
+        userCaptureBuffer = preRoll
+        userCaptureStarted = t - Double(preRoll.count) / rate
+        userCapturing = true
+    }
+
+    private func userCaptureCommit() {
+        userCaptureLock.lock()
+        defer { userCaptureLock.unlock() }
+        guard userCapturing else { return }
+        let started = Int(1000 * userCaptureStarted)
+        let pcm = userCaptureBuffer
+        let seconds = Double(pcm.count) / rate
+        userCaptureBuffer.removeAll(keepingCapacity: true)
+        userCapturing = false
+        userTurnHappened = true
+        if seconds >= userUtteranceMinSeconds {
+            userUtteranceQueue.append((started, pcm))
+        }
+    }
 
     init(input: Device, output: Device, bufferMs: Double, marginMs: Double, frameSamples: Int,
          stepMs: Double, onAudio: @escaping (UnsafeBufferPointer<Float>) -> Void) {
@@ -501,21 +588,80 @@ final class DuplexAudio {
         inputLevel = max(rms(mono), inputLevel * levelDecay(frames))
         resampled.removeAll(keepingCapacity: true)
         resampler.process(mono, into: &resampled)
-        let start = sent
-        sent += resampled.count
-        var k = start / frameSamples
-        while (k + 1) * frameSamples <= sent {
-            let last = (k + 1) * frameSamples - 1 - start
-            statsLock.lock()
-            adcEnd[k] = adc + Double(last) / rate
-            seen[k] = seenAt
-            statsLock.unlock()
-            k += 1
+        // The pre-roll records the microphone as it is, before the turn logic
+        // mutes it; it seeds the utterance capture the moment speech starts.
+        preRoll.append(contentsOf: resampled)
+        if preRoll.count > preRollSamples {
+            preRoll.removeFirst(preRoll.count - preRollSamples)
         }
-        resampled.withUnsafeBufferPointer {
-            onAudio($0)
-            inputTap?($0, adc)
+        let t = now()
+        if !halfDuplex {
+            transmitAudio = true
+        } else {
+            let voice = rms(mono) > userSpeechThreshold
+            switch turn {
+            case .listening:
+                if voice {
+                    turn = .user
+                    lastUserVoice = t
+                    transmitAudio = true
+                    userCaptureReset(at: t)
+                } else {
+                    transmitAudio = false
+                }
+            case .user:
+                transmitAudio = true
+                if voice { lastUserVoice = t }
+                if t - lastUserVoice > userTail { turn = .waiting }
+            case .waiting:
+                transmitAudio = true
+                if voice {
+                    turn = .user
+                    lastUserVoice = t
+                } else if t - lastUserVoice > waitForModel {
+                    turn = .listening
+                    transmitAudio = false
+                    userCaptureCommit()
+                }
+            case .model:
+                transmitAudio = true
+                // The microphone stays muted while the model speaks.
+                for i in resampled.indices { resampled[i] = 0 }
+                inputLevel = 0
+            }
         }
+        if transmitAudio {
+            if !scheduled {
+                scheduled = true
+                os_unfair_lock_lock(&player.lock)
+                player.startAt = adc + lead
+                os_unfair_lock_unlock(&player.lock)
+            }
+            let start = sent
+            sent += resampled.count
+            var k = start / frameSamples
+            while (k + 1) * frameSamples <= sent {
+                let last = (k + 1) * frameSamples - 1 - start
+                statsLock.lock()
+                adcEnd[k] = adc + Double(last) / rate
+                seen[k] = seenAt
+                statsLock.unlock()
+                k += 1
+            }
+            resampled.withUnsafeBufferPointer {
+                onAudio($0)
+                inputTap?($0, adc)
+            }
+        }
+        // While the user has the floor (turn .user or .waiting), keep the buffer
+        // of what they said. ``resampled`` is the model-side 48 kHz mono, and
+        // reading it here is safe because the next iteration clears it on line
+        // 577 before reusing the storage.
+        userCaptureLock.lock()
+        if userCapturing {
+            userCaptureBuffer.append(contentsOf: resampled)
+        }
+        userCaptureLock.unlock()
         return noErr
     }
 
@@ -527,6 +673,28 @@ final class DuplexAudio {
         let dac = hostSeconds(ts.pointee.mHostTime) + outLatency
         player.pull(out, dac: dac)
         outputTap?(UnsafeBufferPointer(out), dac)
+        if halfDuplex {
+            let t = now()
+            let loud = rms(UnsafeBufferPointer(out)) > halfDuplexThreshold
+            if loud {
+                if turn != .model {
+                    modelTurnStart = t
+                    // The model has the floor: stop capturing, or the muted
+                    // (zeroed) microphone would pad the utterance with silence.
+                    userCaptureCommit()
+                }
+                turn = .model
+                lastModelVoice = t
+            } else if turn == .model && t - lastModelVoice > modelSilence {
+                turn = .listening
+                transmitAudio = false
+            }
+            if turn == .model && t - modelTurnStart > modelMaxTurn {
+                turn = .listening
+                transmitAudio = false
+                player.flush()
+            }
+        }
         outputLevel = max(rms(UnsafeBufferPointer(out)), outputLevel * levelDecay(frames))
         return noErr
     }
@@ -546,6 +714,7 @@ final class DuplexAudio {
 
     /// A model frame from the server (`step` is the server's step time).
     func receive(index: Int, pcm: [Float], step: Double) {
+        if suppressesModel { return }
         statsLock.lock()
         received[index] = now()
         serverStep[index] = step

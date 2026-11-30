@@ -10,8 +10,8 @@ import Foundation
 let defaultSocket = (NSTemporaryDirectory() as NSString).appendingPathComponent("haru.sock")
 
 enum Message: UInt8 {
-    case audio = 0x01, start = 0x02, prepare = 0x03
-    case hello = 0x10, frame = 0x11, text = 0x12, assets = 0x13, error = 0x14, ready = 0x15
+    case audio = 0x01, start = 0x02, prepare = 0x03, utterance = 0x04
+    case hello = 0x10, frame = 0x11, text = 0x12, assets = 0x13, error = 0x14, ready = 0x15, transcript = 0x16
 }
 
 final class Connection {
@@ -85,6 +85,13 @@ final class Connection {
 
     func sendAudio(_ samples: UnsafeBufferPointer<Float>) {
         send(.audio, UnsafeRawBufferPointer(samples))
+    }
+
+    /// 48 kHz little-endian float32 PCM of the user's just-finished turn. The
+    /// kind byte tells the server to transcribe it (with parakeet, on a side
+    /// thread) instead of feeding the model.
+    func sendUtterance(_ samples: UnsafeBufferPointer<Float>) {
+        send(.utterance, UnsafeRawBufferPointer(samples))
     }
 
     func sendJSON(_ kind: Message, _ object: [String: Any]) {
