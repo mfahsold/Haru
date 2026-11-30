@@ -14,6 +14,38 @@ sleep 0.5
 rm -f "$SOCK"
 : > "$LOG"
 
+# Pre-flight the power gate before loading a multi-GB model. The server
+# asks for the real grant; this only avoids spending the load for nothing.
+# Gate unreachable or refusing is a "no" — never a silent start.
+if [[ -n "${GATE_URL:-}" ]]; then
+    if ! power=$("$PY" - "$GATE_URL" <<'PYEOF'
+import json, sys, urllib.request
+try:
+    with urllib.request.urlopen(sys.argv[1].rstrip("/") + "/power", timeout=4) as r:
+        power = json.load(r)
+except Exception as exc:
+    print("unreachable:%s" % exc); sys.exit(0)
+voice = power.get("voice")
+if voice is None:
+    print("no-voice-channel")
+elif voice.get("busy"):
+    print("busy")
+else:
+    print("yes" if voice.get("allowed") else "no:" + voice.get("reason", ""))
+PYEOF
+    ); then
+        echo "Gate nicht erreichbar - keine Sitzung (fail closed)." >&2
+        exit 1
+    fi
+    case "$power" in
+        yes) ;;
+        busy) echo "Das Gate sagt: die eine Stimme-Sitzung ist belegt." >&2; exit 1 ;;
+        no-voice-channel) echo "Das Gate hat keinen konfigurierten Stimme-Kanal (MODEL_VOICE)." >&2; exit 1 ;;
+        unreachable:*) echo "Gate nicht erreichbar (${power#unreachable:}) - keine Sitzung." >&2; exit 1 ;;
+        *) echo "Das Gate sagt nein: ${power#no:}" >&2; exit 1 ;;
+    esac
+fi
+
 cleanup() {
     [[ -n "${SRV:-}" ]] && kill "$SRV" 2>/dev/null || true
     pkill -f "haru.sock" 2>/dev/null || true
