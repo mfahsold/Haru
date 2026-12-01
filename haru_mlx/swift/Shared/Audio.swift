@@ -419,8 +419,13 @@ final class DuplexAudio {
     /// already-open turn refreshes on any single above-threshold window
     /// so quiet syllables are not cut off (the streak vs. level split).
     private var voiceStreak = 0
+    /// The walkie-talkie's endpointing: 1.0 s of user silence ends the
+    /// turn, 2.0 s more (was 3.0, live 2026-12-01: "sehr schleppend bis
+    /// gar nicht") confirm it before the commit goes out. Speaking again
+    /// inside the window continues the SAME capture, so a thinking pause
+    /// costs nothing; only a full 3.0 s of silence commits.
     private let userTail: Double = 1.0
-    private let waitForModel: Double = 3.0
+    private let waitForModel: Double = 2.0
     /// Pauses inside model speech no longer drop the turn back to listening
     /// (0.8 s let room noise open a new turn mid-answer, live 2026-12-01:
     /// "er unterbricht seine Generierung").
@@ -440,8 +445,22 @@ final class DuplexAudio {
     private let floorRise: Float = 0.02     // slow: sustained noise adopts the floor in ~1 s
     private let floorFall: Float = 0.05
     private let floorMargin: Float = 4.0    // ~12 dB above the room
+    /// ...but never past this: a measured quiet voice sits at 0.01-0.03 RMS,
+    /// and a floor-driven threshold above ~0.018 made turns fail to open at
+    /// all in a room with a running fan (live, 2026-12-01: "schleppend bis
+    /// gar nicht"). The floor may trim soft noise, never silence the user.
     private var floorHoldUntil: Double = 0
     private let floorHold: Double = 0.5      // post-model hold (output tail bleeds into the mic)
+    private let floorThresholdCap: Float = 0.018
+    /// The last window's verdict, printed by the client on every turn open.
+    private(set) var lastLevel: Float = 0
+    private(set) var lastCrest: Float = 0
+    private(set) var lastThreshold: Float = 0
+    private(set) var lastStreak: Int = 0
+    var triggerSnapshot: String {
+        String(format: "level %.3f crest %.1f floor %.4f thr %.3f streak %d",
+               lastLevel, lastCrest, noiseFloor, lastThreshold, lastStreak)
+    }
     /// Transient rejection by crest factor (peak / RMS over the window).
     /// A voiced syllable sits near 1.4–2, fricatives under ~5, a single
     /// click or key strike explodes past 10 because one sample carries the
@@ -680,10 +699,17 @@ final class DuplexAudio {
             let alpha = level < noiseFloor ? floorFall : floorRise
             noiseFloor += (level - noiseFloor) * alpha
         }
-        let threshold = max(userSpeechThreshold, noiseFloor * floorMargin)
+        let threshold = max(userSpeechThreshold,
+                            min(noiseFloor * floorMargin, floorThresholdCap))
         let isVoice = level > threshold && crest < voiceCrestMax
         if isVoice { voiceStreak += 1 } else { voiceStreak = 0 }
         let sustainedVoice = voiceStreak >= voiceStreakOpen
+        // Diagnostics for the client's `trigger:` line — why a turn opened
+        // or did not, with numbers instead of guesses.
+        lastLevel = level
+        lastCrest = crest
+        lastThreshold = threshold
+        lastStreak = voiceStreak
         let canOpen = t >= floorHoldUntil  // not while the room still rings
         switch turn {
         case .listening:

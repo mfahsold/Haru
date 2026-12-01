@@ -15,6 +15,7 @@ from haru_mlx.native import (
     downsample_2x,
     frames_due,
     normalize_utterance,
+    trim_turn_silence,
     trim_utterance,
 )
 
@@ -107,3 +108,46 @@ def test_frames_due_burst_matches_the_fire_loop():
     # every whole frame fired exactly once; the tail (a partial frame) never
     # fires and is carried over as the next turn's leftover
     assert fired == received // frame_samples
+
+
+class TestTrimTurnSilence:
+    """Dead air around a confirmed turn: 8 s of commit arrive for ~2.5 s of
+    speech (pre-roll + tail + wait), and the reply conditions on it."""
+
+    def test_leading_and_trailing_air_are_cut(self):
+        rate = CLIENT_SAMPLE_RATE
+        speech = (0.1 * np.sin(2 * np.pi * 220 * np.arange(int(1.5 * rate)) / rate)
+                  ).astype(np.float32)
+        turn = np.concatenate([np.zeros(int(3.0 * rate), np.float32), speech,
+                               np.zeros(int(4.0 * rate), np.float32)])
+        trimmed = trim_turn_silence(turn)
+        # speech + 2 x 0.25 s margin + window rounding — never the 8.5 s.
+        assert 1.8 * rate <= len(trimmed) <= 2.3 * rate
+        assert np.max(np.abs(trimmed)) > 0.05  # the speech survived
+
+    def test_speech_dominant_turn_kept_whole(self):
+        rate = CLIENT_SAMPLE_RATE
+        speech = (0.1 * np.sin(2 * np.pi * 180 * np.arange(int(2.0 * rate)) / rate)
+                  ).astype(np.float32)
+        trimmed = trim_turn_silence(speech)
+        assert np.array_equal(trimmed, speech)
+
+    def test_all_silence_returned_unchanged(self):
+        silence = np.zeros(int(6 * CLIENT_SAMPLE_RATE), np.float32)
+        assert len(trim_turn_silence(silence)) == len(silence)
+
+    def test_too_short_untouched(self):
+        short = np.zeros(int(0.1 * CLIENT_SAMPLE_RATE), np.float32)
+        assert len(trim_turn_silence(short)) == len(short)
+
+    def test_quiet_speech_on_room_noise_kept(self):
+        rate = CLIENT_SAMPLE_RATE
+        rng = np.random.default_rng(7)
+        room = (0.001 * rng.standard_normal(int(3.0 * rate))).astype(np.float32)
+        voice = (0.02 * np.sin(2 * np.pi * 200 * np.arange(int(1.0 * rate)) / rate)
+                 ).astype(np.float32)
+        turn = room.copy()
+        turn[int(1.0 * rate):int(1.0 * rate) + len(voice)] += voice
+        trimmed = trim_turn_silence(turn)
+        assert len(trimmed) < len(turn) * 0.75
+        assert np.max(np.abs(trimmed)) > 0.01

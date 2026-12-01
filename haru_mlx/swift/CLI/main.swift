@@ -293,7 +293,12 @@ Thread.detachNewThread {
         let meter = "[" + String(repeating: "#", count: meterLength)
             + String(repeating: "-", count: 10 - meterLength) + "]"
         let turn = audio.turn
-        if turn == .user && previous != .user { view.expectNewTurn() }
+        if turn == .user && previous != .user {
+            view.expectNewTurn()
+            // Evidence over guesswork: every turn open shows its numbers,
+            // so "noise opened a turn" or "my voice did not" is visible.
+            print("trigger: \(audio.triggerSnapshot)")
+        }
         previous = turn
         var label: String
         if !options.halfDuplex {

@@ -121,6 +121,37 @@ def trim_utterance(pcm_48k: np.ndarray) -> np.ndarray:
     return pcm_48k[-limit:] if len(pcm_48k) > limit else pcm_48k
 
 
+def trim_turn_silence(pcm_48k: np.ndarray, window_s: float = 0.02,
+                 margin_s: float = 0.25) -> np.ndarray:
+    """Cut leading/trailing dead air from a confirmed turn, adapting the
+    floor to THIS utterance (15 % of its 95th-percentile window RMS,
+    floor 0.003). A walkie-talkie commit arrives with the pre-roll, the
+    user's tail and the 3 s wait — 8 s in which 2.5 s was speech. Fed
+    like that, the reply conditions mostly on silence (measured
+    2026-12-01: degenerate repetition for a clean greeting), and ASR on
+    a contended GPU needs ~12 s for it (spec: 0.25 s per 10 s). Trimming
+    keeps the SAME audio for ASR and model — one door, one level — and
+    if nothing rises above the floor, the original is returned unchanged.
+    """
+    samples = len(pcm_48k)
+    window = max(1, int(window_s * CLIENT_SAMPLE_RATE))
+    chunks = samples // window
+    if chunks < 4:
+        return pcm_48k
+    frames = pcm_48k[:chunks * window].astype(np.float64).reshape(chunks, window)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    loud = float(np.percentile(rms, 95))
+    if loud <= 1e-6:
+        return pcm_48k
+    active = np.nonzero(rms > max(0.003, loud * 0.15))[0]
+    if not active.size:
+        return pcm_48k
+    margin = int(margin_s * CLIENT_SAMPLE_RATE)
+    start = max(0, int(active[0]) * window - margin)
+    end = min(samples, (int(active[-1]) + 1) * window + margin)
+    return pcm_48k[start:end] if end > start else pcm_48k
+
+
 def frames_due(received: int, queued: int, frame_samples: int) -> int:
     """How many model frames are fully fed and not yet stepped. ``received``
     counts samples, ``queued`` counts frames. The generator gets one
@@ -504,6 +535,12 @@ class NativeServer:
             pcm_48k, gain = normalize_utterance(pcm_48k)
             if gain != 1.0:
                 logger.info("asr: utterance gain %.1fx (quiet voice brought to level)", gain)
+            trimmed = trim_turn_silence(pcm_48k)
+            if len(trimmed) != len(pcm_48k):
+                logger.info("asr: silence trimmed %.1f s -> %.1f s",
+                            len(pcm_48k) / CLIENT_SAMPLE_RATE,
+                            len(trimmed) / CLIENT_SAMPLE_RATE)
+                pcm_48k = trimmed
             try:
                 loop = asyncio.get_running_loop()
                 text = await loop.run_in_executor(
