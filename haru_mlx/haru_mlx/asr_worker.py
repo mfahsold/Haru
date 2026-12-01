@@ -76,6 +76,16 @@ def set_qos(cls=0x19):  # QOS_CLASS_UTILITY: Haru's frame loop outranks us
         pass
 
 
+import mlx.core as _mx
+
+if os.environ.get("HARU_ASR_CPU", "") == "1":
+    # Opt-in only: Parakeet on CPU returns empty text (measured 2026-12-01),
+    # and the qwen3 backend on CPU needs minutes per utterance. On the GPU the
+    # transcription costs the realtime model a bounded slice per turn —
+    # bounded because native.py trims utterances to UTTERANCE_MAX_SECONDS.
+    _mx.set_default_device(_mx.cpu)
+
+
 def transcriber():
     """One callable float32-48k -> text, chosen by HARU_ASR_BACKEND."""
     if BACKEND == "qwen3":

@@ -382,6 +382,12 @@ final class DuplexAudio {
     /// model cannot talk to itself; while it speaks, the microphone is muted so
     /// the speakers cannot feed back (this client has no AEC).
     var halfDuplex = false
+    /// Mic transmit waits for the server's first model frame: while the
+    /// prompt runs, everything the mic sends piles up in the server's input
+    /// queue and turns into seconds of latency for the whole session
+    /// (measured p50 3.7 s live, 2026-12-01). The meter keeps working; the
+    /// wire stays quiet.
+    var gated = true
     /// Speech, not the model's noise floor (about 0.001 RMS in the 8-bit build).
     private let halfDuplexThreshold: Float = 0.005
     /// The user's own voice, measured on the raw microphone.
@@ -595,7 +601,9 @@ final class DuplexAudio {
             preRoll.removeFirst(preRoll.count - preRollSamples)
         }
         let t = now()
-        if !halfDuplex {
+        if gated {
+            transmitAudio = false
+        } else if !halfDuplex {
             transmitAudio = true
         } else {
             let voice = rms(mono) > userSpeechThreshold

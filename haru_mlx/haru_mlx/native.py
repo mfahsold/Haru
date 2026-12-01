@@ -83,6 +83,7 @@ STEP_ALLOWANCE_SECONDS = 0.003  # encoding the last audio block of a frame, on t
 # By default the user's turn must be at least this long before we bother the
 # ASR model (shorter chunks are clipped noise or speech onsets that confuse it).
 UTTERANCE_MIN_SECONDS = 0.3
+UTTERANCE_MAX_SECONDS = 15.0  # a turn longer than this is trimmed to its tail
 # Parakeet's preprocessor expects 16 kHz mono; the wire format is 48 kHz.
 PARAKEET_REPO = "mlx-community/parakeet-tdt-0.6b-v3"
 PARAKEET_SAMPLE_RATE = 16_000
@@ -486,14 +487,22 @@ class NativeServer:
 
         task = asyncio.ensure_future(generate())
         received = queued = 0
+        warned_backlog = False
         leftover = np.zeros(0, dtype=np.float32)
         try:
             while True:
                 kind, payload = await read_message()
                 if kind == UTTERANCE:
                     # Float32 mono PCM at 48 kHz (the same wire format as AUDIO).
-                    # Transcribe on the ASR thread; reply with TRANSCRIPT.
+                    # Transcribe on the ASR thread; reply with TRANSCRIPT. A run
+                    # away turn is trimmed to its tail: the newest words are the
+                    # ones a reply needs, and a bounded job keeps the ASR
+                    # worker's CPU time (and, if HARU_ASR_GPU=1, GPU time)
+                    # bounded too.
                     pcm = np.frombuffer(payload, dtype="<f4").astype(np.float32, copy=False)
+                    limit = int(UTTERANCE_MAX_SECONDS * CLIENT_SAMPLE_RATE)
+                    if len(pcm) > limit:
+                        pcm = pcm[-limit:]
                     logger.info("asr: utterance %.1f s received", len(pcm) / CLIENT_SAMPLE_RATE)
                     asyncio.ensure_future(transcribe_utterance(pcm))
                     continue
@@ -507,6 +516,15 @@ class NativeServer:
                     continue
                 worker.submit(session.feed, pcm)
                 received += len(pcm)
+                backlog_frames = (received - queued) / frame_samples
+                if backlog_frames > 8 and not warned_backlog:
+                    warned_backlog = True
+                    logger.warning("input backlog: %.0f frames queued ahead of "
+                                   "the model — the realtime loop is being "
+                                   "starved", backlog_frames)
+                elif backlog_frames < 2 and warned_backlog:
+                    warned_backlog = False
+                    logger.info("input backlog drained")
                 while received >= (queued + 1) * frame_samples:
                     queued += 1
                     complete.put_nowait(time.perf_counter())

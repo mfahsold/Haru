@@ -210,6 +210,7 @@ Thread.detachNewThread {
     while let (kind, payload) = conn.readMessage() {
         if kind == Message.frame.rawValue {
             let f = decodeFrame(payload)
+            audio.gated = false   // the prompt is done: the model is listening
             audio.receive(index: f.index, pcm: f.pcm, step: f.stepSeconds)
         } else if kind == Message.text.rawValue, !audio.suppressesModel {
             view.append(String(decoding: payload, as: UTF8.self))
