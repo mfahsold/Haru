@@ -126,6 +126,8 @@ class Transcriber:
 
     def _spawn(self) -> bool:
         python = os.environ.get("HARU_ASR_PYTHON", sys.executable)
+        logger.info("asr: spawning worker with %s (backend=%s)",
+                    python, os.environ.get("HARU_ASR_BACKEND", "parakeet"))
         env = dict(os.environ)
         if self._language:
             env.setdefault("HARU_ASR_LANG", self._language)
@@ -472,6 +474,13 @@ class NativeServer:
                 await send(TRANSCRIPT, text.encode("utf-8"))
             except (ConnectionError, asyncio.IncompleteReadError):
                 pass  # the client left while we were transcribing
+            # Words are the door to the model's ears. A turn of pure noise
+            # (mic clicks, breath, the room) transcribes to nothing and is
+            # discarded — feeding it would have the model hallucinate a
+            # conversation around sounds nobody spoke (live complaint,
+            # 2026-12-01: a "Yeah." turned into a 30 s podcast intro).
+            feed_user_audio(pcm_48k)
+
 
         async def generate() -> None:
             while True:
@@ -486,9 +495,20 @@ class NativeServer:
                     return
 
         task = asyncio.ensure_future(generate())
-        received = queued = 0
-        warned_backlog = False
+        feed_state = {"received": 0, "queued": 0, "warned": False}
         leftover = np.zeros(0, dtype=np.float32)
+
+        def feed_user_audio(pcm_48k: np.ndarray) -> None:
+            """One confirmed user turn into the model's ears. The generate
+            loop steps per fed frame; its reply follows the turn."""
+            nonlocal leftover
+            x = np.concatenate([leftover, pcm_48k.astype(np.float32, copy=False)])
+            even = len(x) // 2 * 2
+            leftover = x[even:]
+            pcm24 = downsample_2x(x[:even])
+            if len(pcm24):
+                worker.submit(session.feed, pcm24)
+                feed_state["received"] += len(pcm24)
         try:
             while True:
                 kind, payload = await read_message()
@@ -515,18 +535,18 @@ class NativeServer:
                 if not len(pcm):
                     continue
                 worker.submit(session.feed, pcm)
-                received += len(pcm)
-                backlog_frames = (received - queued) / frame_samples
-                if backlog_frames > 8 and not warned_backlog:
-                    warned_backlog = True
+                feed_state["received"] += len(pcm)
+                backlog_frames = (feed_state["received"] - feed_state["queued"]) / frame_samples
+                if backlog_frames > 8 and not feed_state["warned"]:
+                    feed_state["warned"] = True
                     logger.warning("input backlog: %.0f frames queued ahead of "
                                    "the model — the realtime loop is being "
                                    "starved", backlog_frames)
-                elif backlog_frames < 2 and warned_backlog:
-                    warned_backlog = False
+                elif backlog_frames < 2 and feed_state["warned"]:
+                    feed_state["warned"] = False
                     logger.info("input backlog drained")
-                while received >= (queued + 1) * frame_samples:
-                    queued += 1
+                while feed_state["received"] >= (feed_state["queued"] + 1) * frame_samples:
+                    feed_state["queued"] += 1
                     complete.put_nowait(time.perf_counter())
         finally:
             if gate_task is not None:
@@ -606,8 +626,11 @@ def main(argv: list[str] | None = None) -> None:
         loop = asyncio.get_running_loop()
         import signal as _signal
         stop = loop.create_future()
+        def _stop_once() -> None:
+            if not stop.done():
+                stop.set_result(None)
         for sig in (_signal.SIGTERM, _signal.SIGINT):
-            loop.add_signal_handler(sig, stop.set_result, None)
+            loop.add_signal_handler(sig, _stop_once)
         if os.path.exists(args.socket):
             os.unlink(args.socket)
         listener = await asyncio.start_unix_server(server.handle, path=args.socket)

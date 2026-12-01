@@ -391,7 +391,7 @@ final class DuplexAudio {
     /// Speech, not the model's noise floor (about 0.001 RMS in the 8-bit build).
     private let halfDuplexThreshold: Float = 0.005
     /// The user's own voice, measured on the raw microphone.
-    private let userSpeechThreshold: Float = 0.03
+    private let userSpeechThreshold: Float = 0.05
     enum TurnState { case listening, user, waiting, model }
     private(set) var turn: TurnState = .listening
     private var transmitAudio = false
@@ -601,43 +601,37 @@ final class DuplexAudio {
             preRoll.removeFirst(preRoll.count - preRollSamples)
         }
         let t = now()
-        if gated {
-            transmitAudio = false
-        } else if !halfDuplex {
-            transmitAudio = true
-        } else {
-            let voice = rms(mono) > userSpeechThreshold
-            switch turn {
-            case .listening:
-                if voice {
-                    turn = .user
-                    lastUserVoice = t
-                    transmitAudio = true
-                    userCaptureReset(at: t)
-                } else {
-                    transmitAudio = false
-                }
-            case .user:
-                transmitAudio = true
-                if voice { lastUserVoice = t }
-                if t - lastUserVoice > userTail { turn = .waiting }
-            case .waiting:
-                transmitAudio = true
-                if voice {
-                    turn = .user
-                    lastUserVoice = t
-                } else if t - lastUserVoice > waitForModel {
-                    turn = .listening
-                    transmitAudio = false
-                    userCaptureCommit()
-                }
-            case .model:
-                transmitAudio = true
-                // The microphone stays muted while the model speaks.
-                for i in resampled.indices { resampled[i] = 0 }
-                inputLevel = 0
+        // The turn machine still drives meter, capture and commit. What it
+        // no longer does in half-duplex is put anything on the wire: that is
+        // a walkie-talkie — a turn is buffered, transcribed by the server,
+        // and only reaches the model's ears if the transcription has words.
+        // Noise can never hallucinate a conversation again. Full-duplex
+        // streams live as before.
+        let voice = rms(mono) > userSpeechThreshold
+        switch turn {
+        case .listening:
+            if voice {
+                turn = .user
+                lastUserVoice = t
+                userCaptureReset(at: t)
             }
+        case .user:
+            if voice { lastUserVoice = t }
+            if t - lastUserVoice > userTail { turn = .waiting }
+        case .waiting:
+            if voice {
+                turn = .user
+                lastUserVoice = t
+            } else if t - lastUserVoice > waitForModel {
+                turn = .listening
+                userCaptureCommit()
+            }
+        case .model:
+            // The microphone stays muted while the model speaks.
+            for i in resampled.indices { resampled[i] = 0 }
+            inputLevel = 0
         }
+        transmitAudio = !gated && !halfDuplex
         if transmitAudio {
             if !scheduled {
                 scheduled = true
