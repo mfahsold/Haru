@@ -409,9 +409,18 @@ final class DuplexAudio {
     private var lastUserVoice: Double = 0
     private var lastModelVoice: Double = 0
     private var modelTurnStart: Double = 0
+    /// Consecutive above-threshold input windows. Speech has syllables;
+    /// clicks and cushion thuds do not (one 20 ms window is a spike).
+    /// Starting a turn needs 3 in a row (~60 ms sustained), while an
+    /// already-open turn refreshes on any single above-threshold window
+    /// so quiet syllables are not cut off (the streak vs. level split).
+    private var voiceStreak = 0
     private let userTail: Double = 1.0
     private let waitForModel: Double = 3.0
-    private let modelSilence: Double = 0.8
+    /// Pauses inside model speech no longer drop the turn back to listening
+    /// (0.8 s let room noise open a new turn mid-answer, live 2026-12-01:
+    /// "er unterbricht seine Generierung").
+    private let modelSilence: Double = 1.5
     private let modelMaxTurn: Double = 15.0
     /// Below this the user didn't actually speak: drop the buffer and don't
     /// ask the server to transcribe a chunk of noise.
@@ -624,19 +633,22 @@ final class DuplexAudio {
         // and only reaches the model's ears if the transcription has words.
         // Noise can never hallucinate a conversation again. Full-duplex
         // streams live as before.
-        let voice = rms(mono) > userSpeechThreshold
+        let level = rms(mono)
+        let anyVoice = level > userSpeechThreshold
+        if anyVoice { voiceStreak += 1 } else { voiceStreak = 0 }
+        let sustainedVoice = voiceStreak >= 3
         switch turn {
         case .listening:
-            if voice {
+            if sustainedVoice {
                 turn = .user
                 lastUserVoice = t
                 userCaptureReset(at: t)
             }
         case .user:
-            if voice { lastUserVoice = t }
+            if anyVoice { lastUserVoice = t }
             if t - lastUserVoice > userTail { turn = .waiting }
         case .waiting:
-            if voice {
+            if sustainedVoice {
                 turn = .user
                 lastUserVoice = t
             } else if t - lastUserVoice > waitForModel {
@@ -696,15 +708,18 @@ final class DuplexAudio {
                     // The model has the floor: stop capturing, or the muted
                     // (zeroed) microphone would pad the utterance with silence.
                     userCaptureCommit()
+                    voiceStreak = 0
                 }
                 turn = .model
                 lastModelVoice = t
             } else if turn == .model && t - lastModelVoice > modelSilence {
                 turn = .listening
+                voiceStreak = 0
                 transmitAudio = false
             }
             if turn == .model && t - modelTurnStart > modelMaxTurn {
                 turn = .listening
+                voiceStreak = 0
                 transmitAudio = false
                 player.flush()
             }
