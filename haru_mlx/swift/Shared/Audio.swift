@@ -425,6 +425,35 @@ final class DuplexAudio {
     /// Below this the user didn't actually speak: drop the buffer and don't
     /// ask the server to transcribe a chunk of noise.
     private let userUtteranceMinSeconds: Double = 0.3
+    /// Adaptive noise floor (the classic noise-gate track, e.g. Opus VAD's
+    /// asymmetric floor): the room's own energy, learned in unambiguous
+    /// listening time only, and held off right after the model so its tail
+    /// and the room's reverb cannot train it. The trigger threshold is
+    /// `max(base, floor * margin)` — silence keeps the base 0.015 (a quiet
+    /// voice still opens a turn), a noisy room raises the bar instead of
+    /// turning every kettle into a conversation.
+    private var noiseFloor: Float = 0.0005
+    private let floorRise: Float = 0.02     // slow: sustained noise adopts the floor in ~1 s
+    private let floorFall: Float = 0.05
+    private let floorMargin: Float = 4.0    // ~12 dB above the room
+    private var floorHoldUntil: Double = 0
+    private let floorHold: Double = 0.5      // post-model hold (output tail bleeds into the mic)
+    /// Transient rejection by crest factor (peak / RMS over the window).
+    /// A voiced syllable sits near 1.4–2, fricatives under ~5, a single
+    /// click or key strike explodes past 10 because one sample carries the
+    /// energy. Energy alone cannot tell a knock from a word (Deepgram on
+    /// client-side VAD: "sensitive to any audio energy — background noise,
+    /// TV speech, door slams"); the shape does.
+    private let voiceCrestMax: Float = 6.0
+    /// Consecutive voice-quality windows to OPEN a turn (5 × 20 ms = 100 ms
+    /// sustained speech-shaped energy). Apple's false-trigger mitigation
+    /// confirmed triggers on ~1 s of post-trigger audio and cut unintended
+    /// triggers by 95.8 %; ours is shorter for responsiveness, and the
+    /// server's word gate still gets the last word.
+    private let voiceStreakOpen = 5
+    /// A commit needs speech REGISTERED, not just elapsed duration: "Ja"
+    /// passes, 0.4 s of cushion thud does not.
+    private let userVoicedMinSeconds: Double = 0.25
 
     /// User-turn audio for ASR. The audio thread writes ``userCaptureBuffer``
     /// (capturing = true), resets it on ``.listening → .user``, flushes it on
@@ -434,6 +463,9 @@ final class DuplexAudio {
     private var userCapturing = false
     private var userCaptureBuffer: [Float] = []
     private var userCaptureStarted: Double = 0
+    /// Seconds of voice-QUALITY windows inside the current capture — the
+    /// commit gate measures embedded speech, not elapsed time.
+    private var voicedInCapture: Double = 0
     private var userUtteranceQueue: [(Int, [Float])] = []
     /// Rolling window of the last two seconds of true microphone audio. Speech
     /// detection fires mid-word, so without this the first syllables vanish
@@ -464,6 +496,7 @@ final class DuplexAudio {
         defer { userCaptureLock.unlock() }
         userCaptureBuffer = preRoll
         userCaptureStarted = t - Double(preRoll.count) / rate
+        voicedInCapture = 0
         userCapturing = true
     }
 
@@ -474,9 +507,10 @@ final class DuplexAudio {
         let started = Int(1000 * userCaptureStarted)
         let pcm = userCaptureBuffer
         let seconds = Double(pcm.count) / rate
+        let voiced = voicedInCapture
         userCaptureBuffer.removeAll(keepingCapacity: true)
         userCapturing = false
-        if seconds >= userUtteranceMinSeconds {
+        if seconds >= userUtteranceMinSeconds && voiced >= userVoicedMinSeconds {
             // Only a queued turn unsuppresses the model; a dropped blip must
             // not open the greeting frames (the model greets itself).
             userTurnHappened = true
@@ -633,22 +667,34 @@ final class DuplexAudio {
         // and only reaches the model's ears if the transcription has words.
         // Noise can never hallucinate a conversation again. Full-duplex
         // streams live as before.
+        // Voice decision: shape + adaptive level, never energy alone.
         let level = rms(mono)
-        let anyVoice = level > userSpeechThreshold
-        if anyVoice { voiceStreak += 1 } else { voiceStreak = 0 }
-        let sustainedVoice = voiceStreak >= 3
+        let crest = peak(mono) / max(level, 1e-6)
+        if turn == .listening && t >= floorHoldUntil {
+            // Train only in listening time; nothing here runs while the
+            // model speaks (that case is muted below).
+            let alpha = level < noiseFloor ? floorFall : floorRise
+            noiseFloor += (level - noiseFloor) * alpha
+        }
+        let threshold = max(userSpeechThreshold, noiseFloor * floorMargin)
+        let isVoice = level > threshold && crest < voiceCrestMax
+        if isVoice { voiceStreak += 1 } else { voiceStreak = 0 }
+        let sustainedVoice = voiceStreak >= voiceStreakOpen
+        let canOpen = t >= floorHoldUntil  // not while the room still rings
         switch turn {
         case .listening:
-            if sustainedVoice {
+            if sustainedVoice && canOpen {
                 turn = .user
                 lastUserVoice = t
                 userCaptureReset(at: t)
             }
         case .user:
-            if anyVoice { lastUserVoice = t }
+            // Refresh on level (keeping quiet syllables' tails); opening and
+            // committing decisions elsewhere take the shaped verdict.
+            if isVoice || level > threshold { lastUserVoice = t }
             if t - lastUserVoice > userTail { turn = .waiting }
         case .waiting:
-            if sustainedVoice {
+            if sustainedVoice && canOpen {
                 turn = .user
                 lastUserVoice = t
             } else if t - lastUserVoice > waitForModel {
@@ -686,6 +732,11 @@ final class DuplexAudio {
         userCaptureLock.lock()
         if userCapturing {
             userCaptureBuffer.append(contentsOf: resampled)
+            // While the model has the floor the mic is muted below — its
+            // echo through the speakers must not count as registered speech.
+            if turn != .model && isVoice {
+                voicedInCapture += Double(frames) / rate
+            }
         }
         userCaptureLock.unlock()
         return noErr
@@ -715,11 +766,13 @@ final class DuplexAudio {
             } else if turn == .model && t - lastModelVoice > modelSilence {
                 turn = .listening
                 voiceStreak = 0
+                floorHoldUntil = t + floorHold  // room still carries the last words
                 transmitAudio = false
             }
             if turn == .model && t - modelTurnStart > modelMaxTurn {
                 turn = .listening
                 voiceStreak = 0
+                floorHoldUntil = t + floorHold
                 transmitAudio = false
                 player.flush()
             }
@@ -739,6 +792,13 @@ final class DuplexAudio {
         var sum: Float = 0
         for v in x { sum += v * v }
         return (sum / Float(x.count)).squareRoot()
+    }
+
+    /// Peak magnitude, for the crest factor of the same window.
+    private func peak(_ x: UnsafeBufferPointer<Float>) -> Float {
+        var m: Float = 0
+        for v in x { let a = v >= 0 ? v : -v; if a > m { m = a } }
+        return m
     }
 
     /// A model frame from the server (`step` is the server's step time).
