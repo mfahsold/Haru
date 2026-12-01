@@ -209,14 +209,14 @@ everything from the package root so it cannot come back).
 | --- | --- |
 | `kill -USR1 <pid>` | dumps every thread's Python stack into the server log, keeps running |
 | `kill -USR2 <pid>` | same dump to `/tmp/haru-stacks.txt` |
-| `HARU_VERBOSE=1 ./talk.sh` | logs DEBUG too (frame wakes, worker submits) |
-| `haru-server.log.1` | the previous session's log, kept for comparison |
+| `CHAIN_VERBOSE=1 ./talk.sh` | logs DEBUG too (every message on the socket) |
+| `voice-server.log.1` | the previous session's log, kept for comparison |
 
-Session logs: `haru-server.log` (current), one generation old in
-`.1`. The log carries the whole turn chain: utterance received →
-(`asr: utterance gain Nx` for quiet voices, brought to level) → transcript →
-`asr: fed N s` → input backlog warnings → `client left` step statistics
-(p50/p95/max vs. the step estimate).
+Session logs: `voice-server.log` (current), one generation old in
+`.1`. The chain's log carries each turn as one line — `turn: asr 0.50s
+brain 2.80s tts 3.36s` — plus the drop line when the ear heard no words
+(a silent swallow once hid a sample-rate bug for a whole session). The
+retired `--native` server keeps its old, longer log style.
 
 Two external facts worth knowing: Parakeet ASR returns empty text on CPU
 (the GPU stays the default; a turn is capped at 15 s so its slice stays

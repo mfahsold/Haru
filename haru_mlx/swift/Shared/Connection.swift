@@ -5,9 +5,10 @@
 import Darwin
 import Foundation
 
-/// The model server's socket in this user's temporary directory ($TMPDIR), as
-/// the Python server defaults to.
-let defaultSocket = (NSTemporaryDirectory() as NSString).appendingPathComponent("haru.sock")
+/// The voice server's socket in this user's temporary directory ($TMPDIR), as
+/// `python -m haru_mlx.chain` defaults to. Named for the function, not for
+/// any model: the chain behind it (ASR/brain/TTS) has changed once already.
+let defaultSocket = (NSTemporaryDirectory() as NSString).appendingPathComponent("voice.sock")
 
 enum Message: UInt8 {
     case audio = 0x01, start = 0x02, prepare = 0x03, utterance = 0x04

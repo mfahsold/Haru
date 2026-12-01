@@ -17,9 +17,11 @@ frames at 48 kHz, which is all ``Message.frame`` ever promised.
 
 Environment (defaults are the household as installed 2026-12-01):
 
-    HARU_SOCKET          path of the unix socket   ($TMPDIR/haru.sock)
+    CHAIN_SOCKET         path of the unix socket   ($TMPDIR/voice.sock;
+                         legacy name: HARU_SOCKET)
     GATE_URL             powergate base URL        (empty = standalone)
-    HARU_GATE_MODEL      voice alias in the gate   (haru-4b)
+    GATE_MODEL           voice alias in the gate   (voice:chain; legacy:
+                         HARU_GATE_MODEL)
     ASR_URL              ASR worker                (http://192.168.1.14:8086/asr)
     TTS_URL              TTS worker                (http://192.168.1.14:8085/tts)
     CHAT_URL             chat endpoint             (http://127.0.0.1:8091/v1/chat/completions)
@@ -326,10 +328,11 @@ def serve_forever(path: str) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+    level = logging.DEBUG if os.environ.get("CHAIN_VERBOSE") else logging.INFO
+    logging.basicConfig(level=level, stream=sys.stderr,
                         format="chain %(asctime)s %(levelname)s %(message)s")
-    path = os.environ.get("HARU_SOCKET") or os.path.join(
-        os.environ.get("TMPDIR", "/tmp"), "haru.sock")
+    path = os.environ.get("CHAIN_SOCKET") or os.environ.get("HARU_SOCKET") or \
+        os.path.join(os.environ.get("TMPDIR", "/tmp"), "voice.sock")
     serve_forever(path)
 
 

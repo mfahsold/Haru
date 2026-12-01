@@ -163,7 +163,7 @@ if options.listDevices {
 guard let inDevice = findDevice(options.input, input: true) else { fail("no input device \(options.input ?? "")") }
 guard let outDevice = findDevice(options.output, input: false) else { fail("no output device \(options.output ?? "")") }
 guard let conn = Connection(path: options.socket) else {
-    fail("cannot connect to \(options.socket): start the server first (python -m haru_mlx.native)")
+    fail("cannot connect to \(options.socket): start the server first (python -m haru_mlx.chain)")
 }
 
 guard let (assetsKind, _) = conn.readMessage(), assetsKind == Message.assets.rawValue else { fail("no assets") }

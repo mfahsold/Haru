@@ -10,7 +10,10 @@ harness runs standalone (development), which is the whole point of putting
 the gate in front rather than inside.
 
     GATE_URL=http://127.0.0.1:8090
-    HARU_GATE_MODEL=haru-4b        (the alias registered as MODEL_VOICE)
+    GATE_MODEL=voice:chain         (the gate's VOICE_ALIAS; legacy name:
+                                    HARU_GATE_MODEL — the voice path is a
+                                    chain of workers since 2026-12-01, the
+                                    alias names a session, not a model)
 
 Only the standard library; no dependency on fluxibri_core at runtime.
 """
@@ -42,7 +45,8 @@ class Grant:
         url = os.environ.get("GATE_URL", "").strip()
         if not url:
             return None
-        model = os.environ.get("HARU_GATE_MODEL", "haru-4b")
+        model = os.environ.get("GATE_MODEL") or os.environ.get(
+            "HARU_GATE_MODEL", "voice:chain")
         return cls(url, model)
 
     def _post(self, path: str, body: dict) -> tuple[int, dict]:
