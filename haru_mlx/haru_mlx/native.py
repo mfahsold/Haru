@@ -48,9 +48,11 @@ import argparse
 import asyncio
 import concurrent.futures
 import json
+import faulthandler
 import logging
 import os
 import struct
+import signal
 import subprocess
 import sys
 import tempfile
@@ -106,6 +108,22 @@ def upsample_2x(pcm: np.ndarray) -> np.ndarray:
 def downsample_2x(pcm: np.ndarray) -> np.ndarray:
     """48 kHz -> 24 kHz by pairwise means: every two samples map to exactly one."""
     return pcm.reshape(-1, 2).mean(axis=1)
+
+
+def trim_utterance(pcm_48k: np.ndarray) -> np.ndarray:
+    """A turn longer than UTTERANCE_MAX_SECONDS is trimmed to its tail: the
+    newest words are the ones a reply needs, and a bounded job keeps the ASR
+    worker's CPU time (and, if HARU_ASR_GPU=1, GPU time) bounded too."""
+    limit = int(UTTERANCE_MAX_SECONDS * CLIENT_SAMPLE_RATE)
+    return pcm_48k[-limit:] if len(pcm_48k) > limit else pcm_48k
+
+
+def frames_due(received: int, queued: int, frame_samples: int) -> int:
+    """How many model frames are fully fed and not yet stepped. ``received``
+    counts samples, ``queued`` counts frames. The generator gets one
+    complete() event per due frame; forgetting to fire these is the bug that
+    let the model hear a turn while the realtime loop slept."""
+    return max(0, received // frame_samples - queued)
 
 
 class Transcriber:
@@ -487,6 +505,7 @@ class NativeServer:
                 arrived = await complete.get()
                 if revoked.is_set():
                     return
+                logger.debug("generate: woke for frame %d", feed_state["queued"])
                 frame = await worker.run(session.step)
                 worker.expect(arrived + frame_samples / sample_rate)
                 steps.append(frame.seconds)
@@ -511,7 +530,10 @@ class NativeServer:
                 return
             worker.submit(session.feed, pcm24)
             feed_state["received"] += len(pcm24)
-            while feed_state["received"] >= (feed_state["queued"] + 1) * frame_samples:
+            due = frames_due(feed_state["received"], feed_state["queued"], frame_samples)
+            logger.info("asr: fed %.1fs into the model (%d frames total)",
+                        len(pcm24) / sample_rate, feed_state["received"] // frame_samples)
+            for _ in range(due):
                 feed_state["queued"] += 1
                 complete.put_nowait(time.perf_counter())
         try:
@@ -524,10 +546,7 @@ class NativeServer:
                     # ones a reply needs, and a bounded job keeps the ASR
                     # worker's CPU time (and, if HARU_ASR_GPU=1, GPU time)
                     # bounded too.
-                    pcm = np.frombuffer(payload, dtype="<f4").astype(np.float32, copy=False)
-                    limit = int(UTTERANCE_MAX_SECONDS * CLIENT_SAMPLE_RATE)
-                    if len(pcm) > limit:
-                        pcm = pcm[-limit:]
+                    pcm = trim_utterance(np.frombuffer(payload, dtype="<f4").astype(np.float32, copy=False))
                     logger.info("asr: utterance %.1f s received", len(pcm) / CLIENT_SAMPLE_RATE)
                     asyncio.ensure_future(transcribe_utterance(pcm))
                     continue
@@ -591,12 +610,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--speak-first", action="store_true", help="the model opens the conversation")
     parser.add_argument("--seed", type=int, help="fixed sampling seed for every conversation")
     parser.add_argument("--warm-ms", type=float, default=30.0, help="keep the CPU awake this long before each frame is due (0: off)")
+    parser.add_argument("--verbose", action="store_true", help="log DEBUG too (frame wakes, worker submits)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
+    # Debugging hook: `kill -USR1 <pid>` dumps every thread's Python stack
+    # into the server log (faulthandler); `kill -USR2` dumps to a file and
+    # keeps running. Turns "it hangs" into "here is where it hangs".
+    faulthandler.register(signal.SIGUSR1, chain=False)  # dump + keep running
+    faulthandler.register(signal.SIGUSR2, open("/tmp/haru-stacks.txt", "w"), chain=False)
     backend = LocalBackend(
         args.model or args.hf_repo or DEFAULT_REPO,
         quantize=None if args.quantize == "none" else int(args.quantize),

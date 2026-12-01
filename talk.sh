@@ -12,6 +12,9 @@ PY="$ROOT/.venv/bin/python"
 pkill -f "haru.sock" 2>/dev/null || true
 sleep 0.5
 rm -f "$SOCK"
+# One previous session stays as haru-server.log.1 for debugging; older ones
+# are gone. A session log that survives nothing is a log that teaches nothing.
+[[ -s "$LOG" ]] && mv "$LOG" "$LOG.1"
 : > "$LOG"
 
 # Pre-flight the power gate before loading a multi-GB model. The server
@@ -52,7 +55,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-( cd "$HOME" && exec "$PY" -m haru_mlx.native --quantize 8 --language de --socket "$SOCK" ) >>"$LOG" 2>&1 &
+( cd "$HOME" && exec "$PY" -m haru_mlx.native --quantize 8 --language de --socket "$SOCK" \
+    ${HARU_VERBOSE:+--verbose} ) >>"$LOG" 2>&1 &
 SRV=$!
 
 for _ in $(seq 1 120); do

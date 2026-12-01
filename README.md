@@ -186,3 +186,38 @@ authors and communities.
   [mlx-lm](https://github.com/ml-explore/mlx-lm) and
   [mlx-audio](https://github.com/Blaizzy/mlx-audio) — the array framework and
   the model code `haru_mlx` builds on.
+## Native voice on a Mac (haru_mlx)
+
+Walkie-talkie half-duplex: you speak a turn, the server transcribes it, and
+only a transcript **with words** reaches the model — noise can never start a
+conversation. The reply is streamed to the speakers; then it listens again.
+
+```bash
+make verify                 # tests + import/assets check, the gate before a commit
+make client-build           # rebuild the Swift CLI client
+GATE_URL=http://127.0.0.1:8091 ./talk.sh
+```
+
+The server runs with cwd = `$HOME`, **not** the repo root: from the repo root
+Python imports `haru_mlx/` as a namespace package and `assets/` silently
+vanish (this bit the server, the probes, and pytest alike — `make test` runs
+everything from the package root so it cannot come back).
+
+### Debugging a running server
+
+| Hook | Effect |
+| --- | --- |
+| `kill -USR1 <pid>` | dumps every thread's Python stack into the server log, keeps running |
+| `kill -USR2 <pid>` | same dump to `/tmp/haru-stacks.txt` |
+| `HARU_VERBOSE=1 ./talk.sh` | logs DEBUG too (frame wakes, worker submits) |
+| `haru-server.log.1` | the previous session's log, kept for comparison |
+
+Session logs: `haru-server.log` (current), one generation old in
+`.1`. The log carries the whole turn chain: utterance received → transcript →
+`asr: fed N s` → input backlog warnings → `client left` step statistics
+(p50/p95/max vs. the step estimate).
+
+Two external facts worth knowing: Parakeet ASR returns empty text on CPU
+(the GPU stays the default; a turn is capped at 15 s so its slice stays
+bounded), and a concurrent GPU tenant (e.g. another MLX speech app) doubles
+warm-up time and stretches transcription to 10x — close it before testing.
