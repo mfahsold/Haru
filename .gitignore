@@ -13,6 +13,6 @@ haru/haru/assets/voices/
 haru_mlx/haru_mlx/assets/voices/
 
 # local runs and private audio (never commit recordings)
-haru-server.log
+haru-server.log*
 haru.sock
 audio/

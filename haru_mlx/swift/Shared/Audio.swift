@@ -388,6 +388,10 @@ final class DuplexAudio {
     /// (measured p50 3.7 s live, 2026-12-01). The meter keeps working; the
     /// wire stays quiet.
     var gated = true
+    // MARK: - Tuning
+    // Every number that decides *when something counts as a person speaking*
+    // lives between here and `userVoicedMinSeconds` — nowhere else. Change
+    // one, rebuild (`make client-build`), and say why in its comment.
     /// Speech, not the model's noise floor (about 0.001 RMS in the 8-bit build).
     private let halfDuplexThreshold: Float = 0.005
     /// The user's own voice, measured on the raw microphone. 0.015: a quiet
