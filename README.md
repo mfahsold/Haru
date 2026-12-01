@@ -213,7 +213,8 @@ everything from the package root so it cannot come back).
 | `haru-server.log.1` | the previous session's log, kept for comparison |
 
 Session logs: `haru-server.log` (current), one generation old in
-`.1`. The log carries the whole turn chain: utterance received → transcript →
+`.1`. The log carries the whole turn chain: utterance received →
+(`asr: utterance gain Nx` for quiet voices, brought to level) → transcript →
 `asr: fed N s` → input backlog warnings → `client left` step statistics
 (p50/p95/max vs. the step estimate).
 
@@ -221,3 +222,14 @@ Two external facts worth knowing: Parakeet ASR returns empty text on CPU
 (the GPU stays the default; a turn is capped at 15 s so its slice stays
 bounded), and a concurrent GPU tenant (e.g. another MLX speech app) doubles
 warm-up time and stretches transcription to 10x — close it before testing.
+
+### Talking too quietly
+
+The mic detector starts a turn at 0.015 RMS (speech a metre from a MacBook
+mic is 0.01–0.03; 0.05 missed quiet voices, live 2026-12-01), and the
+server knows the rest: a committed turn is boosted to 0.10 RMS (max 8x) before
+ASR and the model hear it, so a quiet sentence transcribes whole instead of
+fraying into fragments that made the model drift into podcast openings.
+For testing without a mic, `scripts/voice_probe.py` in the fluxibri_core
+repo drives the server directly and saves the spoken reply as a wav you can
+play back with `afplay`.

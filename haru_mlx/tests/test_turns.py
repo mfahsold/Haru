@@ -5,12 +5,16 @@ the model without waking the generator (silence forever), and unbounded ASR
 jobs on long turns.
 """
 import numpy as np
+import pytest
 
 from haru_mlx.native import (
     CLIENT_SAMPLE_RATE,
+    TURN_MAX_GAIN,
+    TURN_TARGET_RMS,
     UTTERANCE_MAX_SECONDS,
     downsample_2x,
     frames_due,
+    normalize_utterance,
     trim_utterance,
 )
 
@@ -34,6 +38,41 @@ def test_trim_utterance_tail_is_the_newest_words():
     out = trim_utterance(pcm)
     assert len(out) == limit
     assert out[0] == pcm[1000]  # exactly the last limit samples
+
+
+def _rms(pcm):
+    return float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
+
+
+def test_normalize_utterance_leaves_silence_alone():
+    out, gain = normalize_utterance(np.zeros(48000, dtype=np.float32))
+    assert gain == 1.0
+    assert np.array_equal(out, np.zeros(48000, dtype=np.float32))
+
+
+def test_normalize_utterance_leaves_normal_voice_alone():
+    # a sine at the target RMS is already on-scale: no gain, no change
+    t = np.arange(48000) / 48000.0
+    pcm = (TURN_TARGET_RMS * np.sqrt(2) * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    out, gain = normalize_utterance(pcm)
+    assert gain == 1.0
+    assert np.array_equal(out, pcm)
+
+
+def test_normalize_utterance_brings_quiet_voice_to_level():
+    quiet = (0.02 * np.ones(48000, dtype=np.float32))  # DC stand-in at 0.02 RMS
+    out, gain = normalize_utterance(quiet)
+    assert 1.0 < gain <= TURN_MAX_GAIN
+    assert _rms(out) == pytest.approx(_rms(quiet) * gain, rel=1e-5)
+    assert _rms(out) == pytest.approx(TURN_TARGET_RMS, rel=1e-4)
+    assert out.max() <= 1.0
+
+
+def test_normalize_utterance_caps_gain_so_hiss_stays_hiss():
+    whisper = (0.001 * np.ones(48000, dtype=np.float32))  # near the noise floor
+    out, gain = normalize_utterance(whisper)
+    assert gain == pytest.approx(TURN_MAX_GAIN)
+    assert _rms(out) == pytest.approx(TURN_MAX_GAIN * 0.001, rel=1e-5)
 
 
 def test_frames_due_counts_full_frames_only():

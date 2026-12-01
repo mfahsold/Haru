@@ -390,12 +390,22 @@ final class DuplexAudio {
     var gated = true
     /// Speech, not the model's noise floor (about 0.001 RMS in the 8-bit build).
     private let halfDuplexThreshold: Float = 0.005
-    /// The user's own voice, measured on the raw microphone.
-    private let userSpeechThreshold: Float = 0.05
+    /// The user's own voice, measured on the raw microphone. 0.015: a quiet
+    /// voice a metre from the MacBook mic sits around 0.01-0.03 RMS; 0.05
+    /// only fires on loud syllables, so turns started mid-word and ASR got
+    /// fragments (live complaint, 2026-12-01: "sehr leise"). The walkie-talkie
+    /// word-gate on the server keeps made-up noise turns out, so erring
+    /// sensitive here costs ASR time, not hallucinated conversations.
+    private let userSpeechThreshold: Float = 0.015
     enum TurnState { case listening, user, waiting, model }
     private(set) var turn: TurnState = .listening
     private var transmitAudio = false
-    private var scheduled = false
+    /// The player start time is latched exactly once. The old `if sent == 0`
+    /// test never went false in half-duplex (sent stays 0 because nothing is
+    /// transmitted), so startAt slid forward on every input callback and
+    /// Player.pull waited for a future that never arrived — the client
+    /// showed the model's words and played silence (live, 2026-12-01).
+    private var startScheduled = false
     private var lastUserVoice: Double = 0
     private var lastModelVoice: Double = 0
     private var modelTurnStart: Double = 0
@@ -457,10 +467,21 @@ final class DuplexAudio {
         let seconds = Double(pcm.count) / rate
         userCaptureBuffer.removeAll(keepingCapacity: true)
         userCapturing = false
-        userTurnHappened = true
         if seconds >= userUtteranceMinSeconds {
+            // Only a queued turn unsuppresses the model; a dropped blip must
+            // not open the greeting frames (the model greets itself).
+            userTurnHappened = true
             userUtteranceQueue.append((started, pcm))
         }
+    }
+
+    /// Latch the player's start time once (see `startScheduled`).
+    private func schedulePlayerStart(adc: Double) {
+        guard !startScheduled else { return }
+        startScheduled = true
+        os_unfair_lock_lock(&player.lock)
+        player.startAt = adc + lead
+        os_unfair_lock_unlock(&player.lock)
     }
 
     init(input: Device, output: Device, bufferMs: Double, marginMs: Double, frameSamples: Int,
@@ -584,11 +605,7 @@ final class DuplexAudio {
         if status != noErr { return status }
         let seenAt = now()
         let adc = hostSeconds(ts.pointee.mHostTime) - inLatency  // ADC time of the first sample
-        if sent == 0 {
-            os_unfair_lock_lock(&player.lock)
-            player.startAt = adc + lead
-            os_unfair_lock_unlock(&player.lock)
-        }
+        schedulePlayerStart(adc: adc)
         let mono = UnsafeBufferPointer(start: buffers[0].mData!.assumingMemoryBound(to: Float.self),
                                        count: Int(frames))
         inputLevel = max(rms(mono), inputLevel * levelDecay(frames))
@@ -633,12 +650,7 @@ final class DuplexAudio {
         }
         transmitAudio = !gated && !halfDuplex
         if transmitAudio {
-            if !scheduled {
-                scheduled = true
-                os_unfair_lock_lock(&player.lock)
-                player.startAt = adc + lead
-                os_unfair_lock_unlock(&player.lock)
-            }
+            schedulePlayerStart(adc: adc)
             let start = sent
             sent += resampled.count
             var k = start / frameSamples

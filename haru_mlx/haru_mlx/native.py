@@ -129,6 +129,34 @@ def frames_due(received: int, queued: int, frame_samples: int) -> int:
     return max(0, received // frame_samples - queued)
 
 
+# A quiet voice a metre from a MacBook mic arrives near 0.01-0.03 RMS;
+# the ASR mel front-end and the model codec were trained on ordinary
+# microphone levels. Bringing a committed turn to a reference level before
+# EITHER of them hears it keeps speech and room noise in their old
+# relation (same gain for both) while putting the turn on-scale.
+# Only boost, never lower, and cap the gain so hiss is not amplified
+# into speech.
+TURN_TARGET_RMS = 0.10
+TURN_MAX_GAIN = 8.0
+
+
+def normalize_utterance(pcm_48k: np.ndarray) -> tuple[np.ndarray, float]:
+    """Boost a committed turn to TURN_TARGET_RMS (returns audio, gain).
+
+    Silence and near-silence pass through untouched with gain 1.0: those
+    turns are discarded by the word-gate anyway, and boosting them would
+    only make the ASR hallucinate words from hiss."""
+    pcm = np.asarray(pcm_48k, dtype=np.float32)
+    if len(pcm) == 0:
+        return pcm, 1.0
+    rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)))
+    if not (rms > 1e-4) or rms >= TURN_TARGET_RMS:
+        # `not (rms > ...)` also catches NaN, which must never be scaled.
+        return pcm, 1.0
+    gain = min(TURN_MAX_GAIN, TURN_TARGET_RMS / rms)
+    return np.clip(pcm * gain, -1.0, 1.0).astype(np.float32), float(gain)
+
+
 class Transcriber:
     """ASR through one helper process (``haru_mlx.asr_worker``).
 
@@ -471,6 +499,11 @@ class NativeServer:
         steps: list[float] = []
 
         async def transcribe_utterance(pcm_48k: np.ndarray) -> None:
+            # One turn, one level: the same normalized audio is transcribed
+            # and fed to the model, so ASR and model agree on what was said.
+            pcm_48k, gain = normalize_utterance(pcm_48k)
+            if gain != 1.0:
+                logger.info("asr: utterance gain %.1fx (quiet voice brought to level)", gain)
             try:
                 loop = asyncio.get_running_loop()
                 text = await loop.run_in_executor(
