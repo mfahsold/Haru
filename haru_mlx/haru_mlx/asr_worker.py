@@ -112,8 +112,22 @@ def transcriber():
 
 def main(argv=None):
     set_qos()
+    import time
     import numpy as np
     say = transcriber()
+    # The first generate of a process pays kernel compilation and GPU
+    # allocation: measured 2.00 s cold vs 0.43 s warm in isolation, and
+    # 12 s for the first turn of a live session (2026-12-01) where the
+    # resident model and other tenants share the device. Pay it now on
+    # silence — before {"ok": true} — so the conversation's first turn
+    # is warm like every later one.
+    warmup_started = time.perf_counter()
+    try:
+        say(np.zeros(int(0.3 * 48_000), dtype=np.float32))
+    except Exception as error:  # a warm-up must never block readiness
+        sys.stderr.write("asr_worker: warm-up %r\n" % (error,))
+    sys.stderr.write("asr_worker: warm-up %.2f s\n"
+                     % (time.perf_counter() - warmup_started))
     sys.stdout.write(json.dumps({"ok": True}) + "\n")
     sys.stdout.flush()
 
