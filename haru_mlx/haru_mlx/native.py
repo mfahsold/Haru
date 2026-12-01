@@ -581,13 +581,30 @@ def main(argv: list[str] | None = None) -> None:
         logger.warning("asr unavailable (transcripts off): %s", error)
 
     async def run() -> None:
+        # talk.sh stops this server with a signal; asyncio finally-blocks do
+        # not run on a default SIGTERM, and an orphaned grant would hold the
+        # house's one voice slot for the rest of its deadline. End the grant
+        # on the way out.
+        loop = asyncio.get_running_loop()
+        import signal as _signal
+        stop = loop.create_future()
+        for sig in (_signal.SIGTERM, _signal.SIGINT):
+            loop.add_signal_handler(sig, stop.set_result, None)
         if os.path.exists(args.socket):
             os.unlink(args.socket)
         listener = await asyncio.start_unix_server(server.handle, path=args.socket)
         # Clients that start this process wait for this line.
         print(f"[native] ready on {args.socket} (step {1000 * server.step_seconds:.0f} ms)", flush=True)
         async with listener:
-            await listener.serve_forever()
+            serve = asyncio.ensure_future(listener.serve_forever())
+            await stop
+            # The one voice slot belongs back to the house, even when the
+            # stop is a signal and no conversation finally-block runs.
+            try:
+                await loop.run_in_executor(None, server.gate.end)
+            except Exception:
+                pass
+            serve.cancel()
 
     try:
         asyncio.run(run())

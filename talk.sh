@@ -70,4 +70,6 @@ if ! grep -q "ready on" "$LOG"; then
     exit 1
 fi
 
-"$CLIENT" --socket "$SOCK" "$@"
+# 2 ms input buffers glitch this device (spurious full-scale spikes keep the
+# half-duplex turn from ever committing); 20 ms is where the meter is honest.
+"$CLIENT" --socket "$SOCK" --buffer-ms 20 --margin-ms 15 "$@"
