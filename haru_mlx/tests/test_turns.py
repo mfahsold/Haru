@@ -151,3 +151,82 @@ class TestTrimTurnSilence:
         trimmed = trim_turn_silence(turn)
         assert len(trimmed) < len(turn) * 0.75
         assert np.max(np.abs(trimmed)) > 0.01
+
+
+class _StubPipe:
+    def write(self, data):
+        pass
+
+    def flush(self):
+        pass
+
+
+class _StubProc:
+    """A worker that either answers (line set) or starves (hang_s)."""
+
+    def __init__(self, line=None, hang_s=0.0):
+        self.stdin = _StubPipe()
+        self.line = line
+        self.hang_s = hang_s
+        self.killed = False
+        if line is not None:
+            import io
+            self.stdout = io.BytesIO(line)
+        else:
+            self.stdout = None
+
+    def readline(self):
+        return self.line
+
+    def kill(self):
+        self.killed = True
+
+    def poll(self):
+        return None
+
+
+class TestAsrDeadline:
+    """Found live 2026-12-01: the worker's generate waits on the GPU behind
+    the streaming model (its QoS yields by design), so a transcription can
+    stay silent for as long as the conversation runs — and the old
+    unbounded readline froze the transcript lane forever. A deadline must
+    drop one transcript, not the conversation."""
+
+    def _transcriber(self, monkeypatch, proc, timeout=0.2):
+        import haru_mlx.native as native
+        monkeypatch.setattr(native, "ASR_ANSWER_TIMEOUT_SECONDS", timeout)
+        t = native.Transcriber()
+        monkeypatch.setattr(t, "_spawn", lambda: setattr(t, "_proc", proc) or True)
+        return t
+
+    def test_a_starving_worker_is_dropped_not_waited_for(self, monkeypatch):
+        import time
+        import threading
+
+        class Starving(_StubProc):
+            def __init__(self):
+                super().__init__()
+                ev = threading.Event()
+                self.stdout = type("R", (), {"readline": lambda s: (ev.wait(5), b"")[1]})()
+                self._ev = ev
+
+        proc = Starving()
+        t = self._transcriber(monkeypatch, proc)
+        started = time.monotonic()
+        text = t.transcribe(np.ones(2 * CLIENT_SAMPLE_RATE, dtype=np.float32))
+        elapsed = time.monotonic() - started
+        assert text == ""
+        assert proc.killed, "a deadlocked worker must be replaced, not nursed"
+        assert elapsed < 2.0, "the deadline is the point: %0.1fs" % elapsed
+
+    def test_an_answering_worker_still_answers(self, monkeypatch):
+        proc = _StubProc(line=b'{"text": "Hallo Haus"}\n')
+        t = self._transcriber(monkeypatch, proc)
+        assert t.transcribe(np.ones(2 * CLIENT_SAMPLE_RATE, dtype=np.float32)) == "Hallo Haus"
+        assert not proc.killed
+
+    def test_a_too_short_turn_never_reaches_the_worker(self, monkeypatch):
+        proc = _StubProc(line=b'{"text": "zu spaet"}\n')
+        t = self._transcriber(monkeypatch, proc)
+        assert t.transcribe(np.ones(100, dtype=np.float32)) == ""
+        assert proc.stdout.read() == b'{"text": "zu spaet"}\n'  # untouched

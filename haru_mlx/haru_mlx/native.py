@@ -86,6 +86,13 @@ STEP_ALLOWANCE_SECONDS = 0.003  # encoding the last audio block of a frame, on t
 # ASR model (shorter chunks are clipped noise or speech onsets that confuse it).
 UTTERANCE_MIN_SECONDS = 0.3
 UTTERANCE_MAX_SECONDS = 15.0  # a turn longer than this is trimmed to its tail
+# How long one transcription may take before the conversation moves on.
+# The worker waits on the GPU by design (QoS utility, it yields to the live
+# model) — so "yields" can mean "waits for as long as the model streams".
+# Measured 2026-12-01: warm worker answered in 0.1 s idle but never answered
+# inside a live, memory-thrashing session, and the unbounded readline froze
+# the transcript lane forever (one late transcript is fine; silence is not).
+ASR_ANSWER_TIMEOUT_SECONDS = 10.0
 TURN_LEAD_SECONDS = 2.0  # silence fed ahead of a confirmed turn; measured
 # 2026-12-01: without lead silence the model answers silence, with 0-1 s it
 # drifts into podcast openings, with 2 s it answers in character (twice)
@@ -253,10 +260,20 @@ class Transcriber:
                 try:
                     self._proc.stdin.write(struct.pack("<I", len(payload)) + payload)
                     self._proc.stdin.flush()
-                    line = self._proc.stdout.readline()
                 except OSError:
                     self._kill()
                     continue
+                line = self._read_answer()
+                if line is None:  # the deadline passed while it stayed alive
+                    # No restart: a worker starved by the GPU is not kinder
+                    # one respawn, and a respawn costs the model-load seconds
+                    # the conversation needs for its next turn anyway.
+                    logger.warning(
+                        "asr: worker answered nothing within %.0f s "
+                        "(device busy?) — transcript dropped",
+                        ASR_ANSWER_TIMEOUT_SECONDS)
+                    self._kill()
+                    return ""
                 if not line:  # the worker died mid-job
                     self._kill()
                     continue
@@ -267,6 +284,24 @@ class Transcriber:
                     continue
             logger.warning("asr: worker died twice; transcripts stay empty for now")
             return ""
+
+    def _read_answer(self):
+        """One worker line with a deadline. The daemon reader survives a
+        timeout only until the killed worker closes the pipe; a killed and
+        respawned worker cannot answer late into the next call's slot."""
+        box = []
+        proc = self._proc  # the pipe of THIS worker, not whatever replaces it
+
+        def reader():
+            try:
+                box.append(proc.stdout.readline())
+            except (OSError, ValueError):
+                box.append(b"")  # pipe closed under us: counts as dead
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        thread.join(ASR_ANSWER_TIMEOUT_SECONDS)
+        return box[0] if box else None
 
     def warm(self) -> None:
         """Load the worker and run one silent transcription (see main())."""
