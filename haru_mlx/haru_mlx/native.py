@@ -495,20 +495,25 @@ class NativeServer:
                     return
 
         task = asyncio.ensure_future(generate())
-        feed_state = {"received": 0, "queued": 0, "warned": False}
-        leftover = np.zeros(0, dtype=np.float32)
+        feed_state = {"received": 0, "queued": 0, "warned": False,
+                      "leftover": np.zeros(0, dtype=np.float32)}
 
         def feed_user_audio(pcm_48k: np.ndarray) -> None:
-            """One confirmed user turn into the model's ears. The generate
-            loop steps per fed frame; its reply follows the turn."""
-            nonlocal leftover
-            x = np.concatenate([leftover, pcm_48k.astype(np.float32, copy=False)])
+            """One user turn into the model's ears — the single door: the
+            AUDIO path streams through it, the UTTERANCE path confirms words
+            first and then feeds whole turns. Advancing the counters fires
+            the generate loop's complete events; its reply follows the turn."""
+            x = np.concatenate([feed_state["leftover"], pcm_48k.astype(np.float32, copy=False)])
             even = len(x) // 2 * 2
-            leftover = x[even:]
+            feed_state["leftover"] = x[even:]
             pcm24 = downsample_2x(x[:even])
-            if len(pcm24):
-                worker.submit(session.feed, pcm24)
-                feed_state["received"] += len(pcm24)
+            if not len(pcm24):
+                return
+            worker.submit(session.feed, pcm24)
+            feed_state["received"] += len(pcm24)
+            while feed_state["received"] >= (feed_state["queued"] + 1) * frame_samples:
+                feed_state["queued"] += 1
+                complete.put_nowait(time.perf_counter())
         try:
             while True:
                 kind, payload = await read_message()
@@ -528,14 +533,7 @@ class NativeServer:
                     continue
                 if kind != AUDIO:
                     continue
-                x = np.concatenate([leftover, np.frombuffer(payload, dtype="<f4")])
-                even = len(x) // 2 * 2
-                leftover = x[even:]
-                pcm = downsample_2x(x[:even])
-                if not len(pcm):
-                    continue
-                worker.submit(session.feed, pcm)
-                feed_state["received"] += len(pcm)
+                feed_user_audio(np.frombuffer(payload, dtype="<f4"))
                 backlog_frames = (feed_state["received"] - feed_state["queued"]) / frame_samples
                 if backlog_frames > 8 and not feed_state["warned"]:
                     feed_state["warned"] = True
@@ -545,9 +543,6 @@ class NativeServer:
                 elif backlog_frames < 2 and feed_state["warned"]:
                     feed_state["warned"] = False
                     logger.info("input backlog drained")
-                while feed_state["received"] >= (feed_state["queued"] + 1) * frame_samples:
-                    feed_state["queued"] += 1
-                    complete.put_nowait(time.perf_counter())
         finally:
             if gate_task is not None:
                 gate_task.cancel()
