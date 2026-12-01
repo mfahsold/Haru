@@ -22,7 +22,9 @@ Environment (defaults are the household as installed 2026-12-01):
     GATE_URL             powergate base URL        (empty = standalone)
     GATE_MODEL           voice alias in the gate   (voice:chain; legacy:
                          HARU_GATE_MODEL)
-    ASR_URL              ASR worker                (http://192.168.1.14:8086/asr)
+    CHAIN_ASR            local | pi                (local: Parakeet on this
+                         Mac's GPU, the Pi Vosk stays the per-turn fallback)
+    ASR_URL              remote ASR worker         (http://192.168.1.14:8086/asr)
     TTS_URL              TTS worker                (http://192.168.1.14:8085/tts)
     CHAT_URL             chat endpoint             (http://127.0.0.1:8091/v1/chat/completions)
     CHAIN_MODEL          model routed by the gate  (jetson:bonsai-9b)
@@ -39,7 +41,9 @@ import logging
 import os
 import socket
 import struct
+import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import wave
@@ -151,11 +155,98 @@ def resample_to_48k(pcm: bytes, rate: int) -> bytes:
     return dst.tobytes()
 
 
+class LocalEar:
+    """Parakeet on this machine's GPU, in the worker process native.py used.
+
+    The protocol is the worker's own: u32 LE byte length, then that many
+    float32 mono samples at 48 kHz, and one JSON line back. The deadline is
+    the 2026-12-01 lesson (ASR deadline, not nurse): a starving worker is
+    killed, the turn falls back to the Pi, the conversation lives.
+    """
+
+    LOAD_SECONDS = 60.0         # model load + warm-up before {"ok": true}
+
+    def __init__(self, timeout: float = 10.0):
+        self.timeout = timeout
+        self.proc = None
+        self.dead = False
+
+    def _line(self, seconds: float) -> dict | None:
+        answer = {}
+
+        def read():
+            try:
+                line = self.proc.stdout.readline()
+                answer["obj"] = json.loads(line) if line else None
+            except (ValueError, OSError):
+                answer["obj"] = None
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(seconds)
+        if reader.is_alive():
+            return None          # caller kills: the read thread dies with the pipe
+        return answer.get("obj")
+
+    def _ensure(self) -> bool:
+        if self.dead:
+            return False
+        if self.proc is not None and self.proc.poll() is None:
+            return True
+        try:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-m", "haru_mlx.asr_worker"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        except OSError as error:
+            logger.warning("local ear cannot start (%r); using the Pi", error)
+            self.dead = True
+            return False
+        if self._line(self.LOAD_SECONDS) is None:
+            logger.warning("local ear did not load in %.0f s; using the Pi",
+                           self.LOAD_SECONDS)
+            self._kill()
+            self.dead = True
+            return False
+        return True
+
+    def _kill(self) -> None:
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+            self.proc = None
+
+    def transcribe(self, float_bytes: bytes) -> str | None:
+        """None means: no words from this ear this turn — caller decides."""
+        if not self._ensure():
+            return None
+        try:
+            self.proc.stdin.write(struct.pack("<I", len(float_bytes)) + float_bytes)
+            self.proc.stdin.flush()
+        except OSError:
+            self._kill()
+            return self.transcribe(float_bytes) if not self.dead else None
+        obj = self._line(self.timeout)
+        if obj is None:
+            logger.warning("local ear exceeded %.0fs: killed, turn goes to the Pi",
+                           self.timeout)
+            self._kill()
+            return None
+        return (obj.get("text") or "").strip()
+
+
 class ChainServer:
     """One client at a time, like the model server was."""
 
     def __init__(self, path: str):
         self.path = path
+        # placement follows measurement, not wish (docs/decisions.md, 2026-12-01):
+        # the Mac's GPU wins the ear when it is actually free; while it is
+        # swap-bound the Pi ear is equal or better, and the fallback covers
+        # both worlds without a config change mid-conversation.
+        self.asr_mode = os.environ.get("CHAIN_ASR", "local").strip().lower()
+        self.ear = LocalEar()
         self.asr_url = os.environ.get("ASR_URL", "http://192.168.1.14:8086/asr")
         self.tts_url = os.environ.get("TTS_URL", "http://192.168.1.14:8085/tts")
         self.chat_url = os.environ.get("CHAT_URL", "http://127.0.0.1:8091/v1/chat/completions")
@@ -280,6 +371,11 @@ class ChainServer:
 
     # -- workers ----------------------------------------------------------
     def hear(self, raw: bytes) -> str:
+        if self.asr_mode == "local":
+            text = self.ear.transcribe(raw)   # the worker eats 48k float directly
+            if text is not None:
+                return text
+            # None: starved or absent — the Pi ear still answers this turn
         pcm = downsample_int16(pcm16_from_float32(raw), IN_RATE, ASR_RATE)
         body = post_bytes(self.asr_url, wav_bytes(pcm, ASR_RATE), "audio/wav", 20.0)
         return json.loads(body or b"{}").get("text", "").strip()
