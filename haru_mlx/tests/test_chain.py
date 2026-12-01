@@ -78,6 +78,28 @@ class ResampleTests(unittest.TestCase):
         self.assertEqual(chain.resample_to_48k(pcm, 48000), pcm)
 
 
+class ToolIntentTests(unittest.TestCase):
+    def setUp(self):
+        self.server = chain.ChainServer("/unused")
+
+    def test_schreib_forces_note_tool(self):
+        self.assertEqual(self.server._forced_tool("schreib in die notiz x"), "note_write")
+
+    def test_merk_dir_forces_memory_not_note(self):
+        # "merk dir" is memory even though no note verb appears
+        self.assertEqual(self.server._forced_tool("merk dir das"), "memory_save")
+
+    def test_plain_greeting_forces_nothing(self):
+        self.assertEqual(self.server._forced_tool("guten morgen"), "")
+
+    def test_spoken_text_strips_emoji_and_markdown(self):
+        raw = "Gemerkt! 🍅📝 **wichtig** _hier_"
+        clean = chain.ChainServer.spoken_text(raw)
+        self.assertNotIn("\U0001F345", clean)
+        self.assertNotIn("*", clean)
+        self.assertIn("Gemerkt", clean)
+
+
 class FramingTests(unittest.TestCase):
     def test_socketpair_round_trip(self):
         a, b = socket.socketpair()

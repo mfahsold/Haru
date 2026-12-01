@@ -30,6 +30,9 @@ Environment (defaults are the household as installed 2026-12-01):
     CHAIN_MODEL          model routed by the gate  (jetson:bonsai-9b)
     CHAIN_VOICE          DE-F | DE-M               (DE-F)
     CHAIN_PERSONA        system prompt override    (Günther, short)
+    FLUXIBRI_CORE        fluxibri_core checkout    (~/Projects/fluxibri_core)
+    FLUXIBRI_MEMORY      shared memory dir         (<core>/tasks/memory)
+    NOTES_DIR            note sandbox for edits    (~/.fluxibri/notes)
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import wave
 
@@ -62,9 +66,141 @@ AUDIO, START, PREPARE, UTTERANCE = 0x01, 0x02, 0x03, 0x04
 HELLO, FRAME, TEXT, ASSETS, ERROR, READY, TRANSCRIPT, GRANT_MSG = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17
 
 PERSONA = os.environ.get("CHAIN_PERSONA") or (
-    "Du bist Günther, der Assistent des Hauses. Antworte auf Deutsch, "
-    "mündlich und in ein bis zwei kurzen Sätzen."
+    "Du bist Günther, der Assistent des Hauses. Antworte auf Deutsch, mündlich "
+    "und in ein bis zwei kurzen Sätzen. Wenn jemand dich bittet, etwas zu "
+    "merken, nachzuschlagen, zu suchen oder zu notieren, rufe WIRKLICH das "
+    "passende Werkzeug auf, bevor du antwortest — ein versprochenes Merken "
+    "ohne Werkzeugaufruf ist ein verlorenes Gedächtnis."
 )
+
+
+PERSONA_TOOLS = (
+    "Werkzeuge: web_search (aktuelle Fakten), web_fetch (eine Seite lesen), "
+    "power_status (Sonne, Überschuss, Freigaben des Hauses — bei solchen Fragen "
+    "IMMER das Werkzeug benutzen, nie raten), memory_save/memory_search (das "
+    "Gedächtnis des Hauses), note_list/note_read/note_write (Notizen). "
+    "Ein, zwei Werkzeuge pro Frage genügen; danach mündlich und kurz antworten."
+)
+
+TOOL_SCHEMAS = [
+    {"type": "function", "function": {
+        "name": "web_search",
+        "description": "Das Web absuchen (DuckDuckGo). Für aktuelle Nachrichten, Zahlen, Fakten.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"},
+            "max_results": {"type": "integer", "minimum": 1, "maximum": 8}},
+            "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "web_fetch",
+        "description": "Eine Webseite als Text holen.",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string"}}, "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "power_status",
+        "description": "Echte Energiedaten des Hauses vom Tor: PV, surplus, Tier, Freigaben, Modus.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "memory_save",
+        "description": "Dem Haus etwas merken (Dauer-Fakt) oder ein Ereignis ins Tagebuch.",
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string"},
+            "kind": {"type": "string", "enum": ["fact", "episode"]}},
+            "required": ["text"]}}},
+    {"type": "function", "function": {
+        "name": "memory_search",
+        "description": "Im Gedächtnis des Hauses nachschlagen.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"}}, "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "note_list",
+        "description": "Notizen auflisten.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "note_read",
+        "description": "Eine Notiz lesen.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}}, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "note_write",
+        "description": "Eine Notiz anlegen oder überschreiben (Text, kein Anhängen).",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "text": {"type": "string"}}, "required": ["name", "text"]}}},
+]
+
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) fluxibri-voice/1.0"
+
+
+def get_json(url: str, timeout: float = 15.0) -> dict:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read() or b"{}")
+
+
+def web_search(query: str, max_results: int = 5) -> str:
+    """Bing's RSS output (`format=rss`) — real XML, no HTML scraping, no API
+    key. DuckDuckGo turned to a 202-challenge page for non-JS clients
+    (measured 2026-12-01); rule 7 forbids API *providers* for compute, but
+    reading a public search feed with a GET is neither cloud nor fallback.
+    The results are the web's words, not the model's, which is the point."""
+    import xml.etree.ElementTree as ET
+    url = ("https://www.bing.com/search?q=" + urllib.parse.quote_plus(query)
+           + "&format=rss")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=15.0) as response:
+        raw = response.read()
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return "suche: unlesbare antwort"
+    lines = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        desc = (item.findtext("description") or "").strip()
+        if title:
+            lines.append("%d. %s — %s — %s" % (len(lines) + 1, title, desc[:200], link))
+        if len(lines) >= max_results:
+            break
+    return "\n".join(lines) if lines else "keine treffer"
+
+
+def web_fetch(url: str, max_chars: int = 1500) -> str:
+    if not url.startswith(("http://", "https://")):
+        return "Fehler: nur http(s)"
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=15.0) as response:
+        raw = response.read(400_000).decode("utf-8", "replace")
+    from html.parser import HTMLParser
+
+    class Text(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.parts, self._skip = [], 0
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("script", "style", "nav", "footer"):
+                self._skip += 1
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style", "nav", "footer") and self._skip:
+                self._skip -= 1
+
+        def handle_data(self, data):
+            if not self._skip and data.strip():
+                self.parts.append(data.strip())
+
+    parser = Text()
+    parser.feed(raw)
+    return " ".join(parser.parts)[:max_chars]
+
+
+def safe_note_name(name: str) -> str:
+    """The edit sandbox is a name game: no paths, no parents, always .md."""
+    name = str(name).strip().lower().replace(" ", "-")
+    name = "".join(ch for ch in name if ch.isalnum() or ch in "-_.äöüß")
+    name = name.strip("._") or "notiz"
+    return (name[:40] + ".md").replace("..", "-")
 
 
 class WorkerError(Exception):
@@ -236,6 +372,19 @@ class LocalEar:
         return (obj.get("text") or "").strip()
 
 
+def _memory_store():
+    """The SAME store ask.py and agent_loop write to — one journal, no fork."""
+    import importlib.util
+    core = os.environ.get("FLUXIBRI_CORE",
+                          os.path.expanduser("~/Projects/fluxibri_core"))
+    spec = importlib.util.spec_from_file_location("fluxibri_memory",
+                                                  os.path.join(core, "scripts", "memory.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    root = os.environ.get("FLUXIBRI_MEMORY") or os.path.join(core, "tasks", "memory")
+    return module.Memory(root)
+
+
 class ChainServer:
     """One client at a time, like the model server was."""
 
@@ -253,12 +402,22 @@ class ChainServer:
         self.model = os.environ.get("CHAIN_MODEL", "jetson:bonsai-9b")
         self.voice = os.environ.get("CHAIN_VOICE", "DE-F")
         self.lock = __import__("threading").Lock()
+        self.gate_url = os.environ.get("GATE_URL", "").rstrip("/")
+        self.notes_dir = os.environ.get(
+            "NOTES_DIR", os.path.expanduser("~/.fluxibri/notes"))
+        self.grant_seconds = 0
+        self._memory = None
+        self.history = []          # (user, assistant) pairs of THIS session
+        self.active_grant = None   # what a SIGTERM still owes the gate
 
     # -- framing ----------------------------------------------------------
     def send(self, conn: socket.socket, kind: int, payload: bytes) -> None:
         header = struct.pack("<BI", kind, len(payload))
         with self.lock:
-            conn.sendall(header + payload)
+            try:
+                conn.sendall(header + payload)
+            except OSError:
+                raise           # writer's caller decides; never spin into the void
 
     def send_json(self, conn, kind, obj) -> None:
         self.send(conn, kind, json.dumps(obj).encode("utf-8"))
@@ -292,6 +451,7 @@ class ChainServer:
         logger.info("start: %s", payload[:120])
 
         grant = Grant.from_env()
+        self.active_grant = grant
         if grant is not None:
             ok, reason = grant.start()
             if not ok:
@@ -301,6 +461,7 @@ class ChainServer:
                 return
             self.send_json(conn, GRANT_MSG, {"state": "granted",
                                              "seconds_left": grant.seconds_left})
+        self.history = []           # a session remembers its own conversation
         self.send_json(conn, HELLO, {"frame_samples": FRAME_SAMPLES, "step_ms": STEP_MS})
 
         while True:
@@ -318,9 +479,11 @@ class ChainServer:
 
         if grant is not None:
             grant.end()
+        self.active_grant = None
         logger.info("session ended")
 
     def handle_utterance(self, conn, raw: bytes, grant) -> bool:
+        # (returns False the moment the socket dies, so the session loop ends)
         """Ear -> brain -> mouth, one turn. False ends the session."""
         if grant is not None:
             ok, reason = grant.renew()
@@ -331,6 +494,7 @@ class ChainServer:
                 return False
             self.send_json(conn, GRANT_MSG, {"state": "granted",
                                              "seconds_left": grant.seconds_left})
+            self.grant_seconds = grant.seconds_left
 
         t0 = time.monotonic()
         try:
@@ -357,6 +521,8 @@ class ChainServer:
             return True
         if not answer:
             return True
+        self.history.append(("user", heard))
+        self.history.append(("assistant", answer))
         self.send(conn, TEXT, answer.encode("utf-8"))
         t_llm = time.monotonic() - t1
 
@@ -369,6 +535,80 @@ class ChainServer:
                     t_asr, t_llm, time.monotonic() - t2)
         return True
 
+    # -- tools --------------------------------------------------------------
+    def run_tool(self, name: str, args: dict) -> str:
+        try:
+            if name == "web_search":
+                return web_search(args.get("query", ""), int(args.get("max_results", 5)))
+            if name == "web_fetch":
+                return web_fetch(args.get("url", ""))
+            if name == "power_status":
+                if not self.gate_url:
+                    return "kein Gate konfiguriert (GATE_URL leer)"
+                power = get_json(self.gate_url + "/power", 8.0)
+                # structure lesson of 2026-12-01: the gate nests its signals
+                # (signals/decision/voice) and a top-level guess silently read
+                # as "no data" — the model then invented 119 W. Units spelled.
+                sig = power.get("signals") or {}
+                dec = power.get("decision") or {}
+                voice = power.get("voice") or {}
+                parts = [
+                    "PV: %s W | Last: %s W | UEBERSCHUSS: %s W (Watt, nicht kWh)"
+                    % (sig.get("pv_w"), sig.get("load_w"), dec.get("surplus_w")),
+                    "interaktiv erlaubt: %s | tier: %s | modell: %s | grund: %s"
+                    % (dec.get("allowed"), dec.get("tier"), dec.get("model"),
+                       dec.get("reason")),
+                ]
+                if voice:
+                    parts.append("voice: erlaubt=%s minuten=%s busy=%s"
+                                 % (voice.get("allowed"),
+                                    (self.grant_seconds or voice.get("seconds", 0)) // 60,
+                                    voice.get("busy")))
+                energy = power.get("energy") or {}
+                if energy:
+                    parts.append("background-budget: %s/%s Wh benutzt"
+                                 % (energy.get("used_wh"), energy.get("budget_wh")))
+                if power.get("next_window_s") is not None:
+                    parts.append("naechstes fenster in s: %s" % power["next_window_s"])
+                return "\n".join(parts)[:1200] or "keine signale"
+            if name == "memory_save":
+                if self._memory is None:
+                    self._memory = _memory_store()
+                text = args.get("text", "").strip()
+                if not text:
+                    return "leerer Text"
+                if args.get("kind", "fact") == "episode":
+                    self._memory.append({"task": "voice", "prompt": "(gesprochen)",
+                                         "answer": text, "model": self.model})
+                else:
+                    self._memory.add_fact(text, source="voice")
+                return "gemerkt"
+            if name == "memory_search":
+                if self._memory is None:
+                    self._memory = _memory_store()
+                hits = self._memory.recall(args.get("query", ""), k=4, max_tokens=400)
+                return "\n".join(h["text"] if isinstance(h, dict) else str(h)
+                                  for h in hits) or "nichts gefunden"
+            if name in ("note_list", "note_read", "note_write"):
+                os.makedirs(self.notes_dir, exist_ok=True)
+                if name == "note_list":
+                    files = sorted(f for f in os.listdir(self.notes_dir) if f.endswith(".md"))
+                    return "\n".join(files) or "keine notizen"
+                path = os.path.join(self.notes_dir, safe_note_name(args.get("name", "")))
+                if name == "note_read":
+                    try:
+                        with open(path, "r", encoding="utf-8") as handle:
+                            return handle.read(4000)
+                    except FileNotFoundError:
+                        return "notiz existiert nicht"
+                text = str(args.get("text", ""))[:20000]
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                return "geschrieben: " + os.path.basename(path)
+            return "unbekanntes werkzeug: " + name
+        except Exception as error:                 # a tool fails into text, never into the loop
+            return "werkzeug-fehler: %r" % (error,)
+
     # -- workers ----------------------------------------------------------
     def hear(self, raw: bytes) -> str:
         if self.asr_mode == "local":
@@ -380,17 +620,79 @@ class ChainServer:
         body = post_bytes(self.asr_url, wav_bytes(pcm, ASR_RATE), "audio/wav", 20.0)
         return json.loads(body or b"{}").get("text", "").strip()
 
+    # A 9b that "decides" to use memory often just claims it did (measured
+    # 2026-12-01: "Ich habe mir gemerkt…" — nothing on disk). The chain does
+    # the deciding: intent verbs name the exact tool, and llama.cpp honours
+    # a named tool_choice as a hard demand. Models lie; routing does not.
+    # (verb fragments, matched lowercased and umlaut-insensitive)
+    INTENT_TOOLS = (
+        (("notiz", "schreib in", "schreib mir", "notier"), "note_write"),
+        (("merk dir", "merke dir", "vergiss nicht", "gedaechtnis", "gedächtnis"), "memory_save"),
+        (("such", "recherch", "googl", "aktuell", "nachricht", "wer ist", "was ist los",
+          "wie viele", "wieviel", "wie viel"), "web_search"),
+        (("überschuss", "uberschuss", "sonne", "watt", "kwh", "akku", "energie",
+          "freigabe", "wie lange", "pv", "netz"), "power_status"),
+    )
+
+    def _forced_tool(self, lowered: str) -> str:
+        for verbs, tool in self.INTENT_TOOLS:
+            if any(verb in lowered for verb in verbs):
+                return tool
+        return ""
+
     def think(self, heard: str) -> str:
-        body = post_json(self.chat_url, {
-            "model": self.model,
-            "messages": [{"role": "system", "content": PERSONA},
-                         {"role": "user", "content": heard}],
-            "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "160")),
-        }, 90.0)
-        message = (body.get("choices") or [{}])[0].get("message") or {}
+        """Persona, this session's history, then up to 3 tool rounds. The
+        contract is OpenAI-shaped, so any engine behind the gate that speaks
+        it (llama.cpp --jinja today, MLX tomorrow) gets the same tools."""
+        messages = [{"role": "system", "content": PERSONA + "\n\n" + PERSONA_TOOLS}]
+        for speaker, words in self.history[-8:]:
+            messages.append({"role": speaker, "content": words})
+        messages.append({"role": "user", "content": heard})
+        lowered = heard.lower()
+        forced = self._forced_tool(lowered)
+        body = {"model": self.model, "messages": messages,
+                # voice-length cap: a rambling 700-token answer was 700 KB of
+                # spoken filler; two sentences fit ears and watts alike
+                "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320")),
+                "tools": TOOL_SCHEMAS,
+                "tool_choice": ({"type": "function", "function": {"name": forced}}
+                                if forced else "auto")}
+        for _round in range(4):
+            reply = post_json(self.chat_url, body, 90.0)
+            message = (reply.get("choices") or [{}])[0].get("message") or {}
+            calls = message.get("tool_calls") or []
+            if not calls:
+                return (message.get("content") or "").strip()
+            messages.append(message)
+            # after a tool came back, the model tends to hold a speech; the
+            # voice budget for the final sentence is deliberately small
+            body["max_tokens"] = min(int(body["max_tokens"]), 160)
+            names = []
+            for call in calls:
+                function = call.get("function") or {}
+                try:
+                    args = json.loads(function.get("arguments") or "{}")
+                except ValueError:
+                    args = {}
+                names.append(function.get("name", "?"))
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
+                                 "content": self.run_tool(function.get("name", ""), args)})
+            logger.info("tools: %s", ", ".join(names))
         return (message.get("content") or "").strip()
 
+    @staticmethod
+    def spoken_text(text: str) -> str:
+        """What a mouth can say: no markdown, no emoji. (A reply of
+        "🍅📝" once wedged the whole turn behind a TTS timeout.)"""
+        import re
+        text = re.sub(r"[*_#`>|]", " ", text)
+        text = "".join(ch for ch in text if ord(ch) < 0x2500 or ch in "€")
+        return re.sub(r"\s+", " ", text).strip()
+
     def speak(self, conn, text: str) -> None:
+        text = self.spoken_text(text)
+        if not text:
+            return
         raw = post_bytes(self.tts_url, json.dumps({"text": text, "voice": self.voice}).encode(),
                          "application/json", 30.0)
         pcm, rate = wav_pcm16(raw)
@@ -399,9 +701,21 @@ class ChainServer:
         stride = FRAME_SAMPLES * 4
         for offset in range(0, len(float_bytes), stride):
             chunk = float_bytes[offset:offset + stride]
-            self.send(conn, FRAME, struct.pack("<If", index, STEP_MS) + chunk)
+            try:
+                self.send(conn, FRAME, struct.pack("<If", index, STEP_MS) + chunk)
+            except OSError:
+                return          # the listener left mid-sentence; stop talking
             index += 1
             time.sleep(SEND_PACE)
+
+
+def _release_grant_on_signal(server: "ChainServer", signum, frame) -> None:
+    """A killed chain must not steal the household's one voice slot for the
+    grant's full lifetime — pkill in a dev loop taught this the loud way."""
+    if server.active_grant is not None:
+        server.active_grant.end()
+        logger.info("grant released on signal %s", signum)
+    raise SystemExit(0)
 
 
 def serve_forever(path: str) -> None:
@@ -413,7 +727,15 @@ def serve_forever(path: str) -> None:
     listener.bind(path)
     listener.listen(1)
     server = ChainServer(path)
-    logger.info("chain listening on %s (brain %s via %s)", path, server.model, server.chat_url)
+    import signal as _signal
+    for _sig in (_signal.SIGTERM, _signal.SIGINT):
+        _signal.signal(_sig, lambda num, frame: _release_grant_on_signal(server, num, frame))
+    logger.info("chain listening on %s (brain %s via %s, ear %s)",
+                path, server.model, server.chat_url, server.asr_mode)
+    if server.asr_mode == "local":
+        # pay the cold-start (model load + warm-up) at boot, not inside the
+        # user's first turn — measured 2.56 s vs 0.5 s when it was pre-paid
+        threading.Thread(target=server.ear._ensure, daemon=True).start()
     while True:
         conn, _ = listener.accept()
         with conn:
