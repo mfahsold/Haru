@@ -86,6 +86,9 @@ STEP_ALLOWANCE_SECONDS = 0.003  # encoding the last audio block of a frame, on t
 # ASR model (shorter chunks are clipped noise or speech onsets that confuse it).
 UTTERANCE_MIN_SECONDS = 0.3
 UTTERANCE_MAX_SECONDS = 15.0  # a turn longer than this is trimmed to its tail
+TURN_LEAD_SECONDS = 2.0  # silence fed ahead of a confirmed turn; measured
+# 2026-12-01: without lead silence the model answers silence, with 0-1 s it
+# drifts into podcast openings, with 2 s it answers in character (twice)
 # Parakeet's preprocessor expects 16 kHz mono; the wire format is 48 kHz.
 PARAKEET_REPO = "mlx-community/parakeet-tdt-0.6b-v3"
 PARAKEET_SAMPLE_RATE = 16_000
@@ -497,7 +500,11 @@ class NativeServer:
             # discarded — feeding it would have the model hallucinate a
             # conversation around sounds nobody spoke (live complaint,
             # 2026-12-01: a "Yeah." turned into a 30 s podcast intro).
-            feed_user_audio(pcm_48k)
+            # The turn goes in with 2 s of lead silence: the model must be
+            # listening when the speech arrives (measured 2026-12-01 —
+            # without it: silence; 0-1 s: podcast openings; 2 s: in
+            # character, twice).
+            feed_user_audio(pcm_48k, lead_silence=TURN_LEAD_SECONDS)
 
 
         async def generate() -> None:
@@ -517,12 +524,15 @@ class NativeServer:
         feed_state = {"received": 0, "queued": 0, "warned": False,
                       "leftover": np.zeros(0, dtype=np.float32)}
 
-        def feed_user_audio(pcm_48k: np.ndarray) -> None:
+        def feed_user_audio(pcm_48k: np.ndarray, lead_silence: float = 0.0) -> None:
             """One user turn into the model's ears — the single door: the
             AUDIO path streams through it, the UTTERANCE path confirms words
             first and then feeds whole turns. Advancing the counters fires
-            the generate loop's complete events; its reply follows the turn."""
-            x = np.concatenate([feed_state["leftover"], pcm_48k.astype(np.float32, copy=False)])
+            the generate loop's complete events; its reply follows the turn.
+            A burst-fed turn carries its own lead silence: a live mic would
+            deliver it, a walkie-talkie commit must bring it."""
+            lead = np.zeros(int(lead_silence * CLIENT_SAMPLE_RATE), dtype=np.float32)
+            x = np.concatenate([feed_state["leftover"], lead, pcm_48k.astype(np.float32, copy=False)])
             even = len(x) // 2 * 2
             feed_state["leftover"] = x[even:]
             pcm24 = downsample_2x(x[:even])
