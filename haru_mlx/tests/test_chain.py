@@ -100,6 +100,27 @@ class ToolIntentTests(unittest.TestCase):
         self.assertIn("Gemerkt", clean)
 
 
+class SentencePumpTests(unittest.TestCase):
+    """The streaming split: closed sentences go to the mouth, the open
+    tail waits. Pure regex behaviour, no sockets involved."""
+
+    def split(self, buf):
+        return chain.ChainServer.SENTENCE_END.split(buf)
+
+    def test_closed_sentences_split_open_tail_stays(self):
+        pieces = self.split("Der rote Planet ist Mars. Er he")
+        self.assertEqual(pieces[0], "Der rote Planet ist Mars.")
+        self.assertTrue(pieces[-1].startswith("Er he"))
+
+    def test_incomplete_sentence_is_one_piece(self):
+        self.assertEqual(len(self.split("noch ganz ohne punkt")), 1)
+
+    def test_question_and_exclamation_close_sentences(self):
+        pieces = self.split("Wie geht es dir? Gut! Weiter")
+        self.assertEqual(len(pieces), 3)
+        self.assertTrue(pieces[-1].startswith("Weiter"))
+
+
 class FramingTests(unittest.TestCase):
     def test_socketpair_round_trip(self):
         a, b = socket.socketpair()

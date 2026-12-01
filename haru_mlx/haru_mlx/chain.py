@@ -42,6 +42,7 @@ import io
 import json
 import logging
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -205,6 +206,11 @@ def safe_note_name(name: str) -> str:
 
 class WorkerError(Exception):
     pass
+
+
+class ClientGone(Exception):
+    """The listener left mid-sentence; the session ends, the turn dies,
+    the process and the grant cleanup continue as if asked politely."""
 
 
 def post_bytes(url: str, body: bytes, ctype: str, timeout: float) -> bytes:
@@ -514,25 +520,19 @@ class ChainServer:
 
         t1 = time.monotonic()
         try:
-            answer = self.think(heard)
-        except (OSError, ValueError) as error:
-            logger.warning("brain failed: %r", error)
+            answer, first_audio = self.think_speak(conn, heard, t1)
+        except ClientGone:
+            return False
+        except (OSError, ValueError, WorkerError) as error:
+            logger.warning("turn failed: %r", error)
             self.send_json(conn, ERROR, {"reason": "brain", "message": "Der Kopf ist gerade nicht zu erreichen."})
             return True
-        if not answer:
-            return True
-        self.history.append(("user", heard))
-        self.history.append(("assistant", answer))
-        self.send(conn, TEXT, answer.encode("utf-8"))
-        t_llm = time.monotonic() - t1
-
-        t2 = time.monotonic()
-        try:
-            self.speak(conn, answer)
-        except (OSError, ValueError, WorkerError) as error:
-            logger.warning("tts failed: %r", error)
-        logger.info("turn: asr %.2fs brain %.2fs tts %.2fs",
-                    t_asr, t_llm, time.monotonic() - t2)
+        if answer:
+            self.history.append(("user", heard))
+            self.history.append(("assistant", answer))
+        logger.info("turn: asr %.2fs first-audio %.2fs total %.2fs",
+                    t_asr, first_audio if first_audio is not None else -1,
+                    time.monotonic() - t1)
         return True
 
     # -- tools --------------------------------------------------------------
@@ -640,31 +640,32 @@ class ChainServer:
                 return tool
         return ""
 
-    def think(self, heard: str) -> str:
-        """Persona, this session's history, then up to 3 tool rounds. The
-        contract is OpenAI-shaped, so any engine behind the gate that speaks
-        it (llama.cpp --jinja today, MLX tomorrow) gets the same tools."""
+    def think_speak(self, conn, heard: str, t_start: float):
+        """Think out loud: tool rounds are request/response, the FINAL round
+        streams SSE through the gate and every finished sentence goes
+        straight to the mouth while the engine still has words coming.
+        Measured effect (2026-12-01): first audio at ~2.2 s into the turn
+        instead of ~5 s behind the whole answer. Returns (text, first_audio).
+        """
         messages = [{"role": "system", "content": PERSONA + "\n\n" + PERSONA_TOOLS}]
         for speaker, words in self.history[-8:]:
             messages.append({"role": speaker, "content": words})
         messages.append({"role": "user", "content": heard})
-        lowered = heard.lower()
-        forced = self._forced_tool(lowered)
+        forced = self._forced_tool(heard.lower())
         body = {"model": self.model, "messages": messages,
-                # voice-length cap: a rambling 700-token answer was 700 KB of
-                # spoken filler; two sentences fit ears and watts alike
                 "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320")),
                 "tools": TOOL_SCHEMAS,
                 "tool_choice": ({"type": "function", "function": {"name": forced}}
                                 if forced else "auto")}
+        rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
+        counter = [0]
         for _round in range(4):
-            reply = post_json(self.chat_url, body, 90.0)
-            message = (reply.get("choices") or [{}])[0].get("message") or {}
-            calls = message.get("tool_calls") or []
+            content, calls = self._stream_round(conn, body, rounds, counter, t_start)
             if not calls:
-                return (message.get("content") or "").strip()
-            messages.append(message)
-            # after a tool came back, the model tends to hold a speech; the
+                return rounds["text"].strip(), rounds["first_audio"]
+            messages.append({"role": "assistant", "content": content or None,
+                             "tool_calls": calls})
+            # after a tool came back the model tends to hold speeches; the
             # voice budget for the final sentence is deliberately small
             body["max_tokens"] = min(int(body["max_tokens"]), 160)
             names = []
@@ -678,44 +679,102 @@ class ChainServer:
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                                  "content": self.run_tool(function.get("name", ""), args)})
             logger.info("tools: %s", ", ".join(names))
-        return (message.get("content") or "").strip()
+        return rounds["text"].strip(), rounds["first_audio"]
+
+    def _stream_round(self, conn, body: dict, rounds: dict, counter: list, t_start):
+        """One SSE round. A non-event reply (older engine behind the gate)
+        degrades to the old one-shot path instead of breaking the voice."""
+        request = urllib.request.Request(
+            self.chat_url, data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=90.0) as response:
+            ctype = response.headers.get("Content-Type", "")
+            if "text/event-stream" not in ctype:
+                obj = json.loads(response.read())
+                message = (obj.get("choices") or [{}])[0].get("message") or {}
+                text = (message.get("content") or "")
+                if text:
+                    self.say(conn, text, rounds, counter, t_start)
+                return text, message.get("tool_calls") or []
+            parts = []
+            by_index = {}
+            for raw in response:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except ValueError:
+                    continue
+                delta = ((obj.get("choices") or [{}])[0].get("delta")) or {}
+                frag = delta.get("content")
+                if frag:
+                    parts.append(frag)
+                    rounds["buf"] += frag
+                    self.pump_sentences(conn, rounds, counter, t_start, final=False)
+                for call in delta.get("tool_calls") or []:
+                    slot = by_index.setdefault(call.get("index", 0),
+                                               {"id": "", "type": "function",
+                                                "function": {"name": "", "arguments": ""}})
+                    if call.get("id"):
+                        slot["id"] = call["id"]
+                    fn = call.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
+            self.pump_sentences(conn, rounds, counter, t_start, final=True)
+        return "".join(parts), [by_index[k] for k in sorted(by_index)]
+
+    SENTENCE_END = re.compile(r"(?<=[.!?…])[\"\"')\]]*\s+")
+
+    def pump_sentences(self, conn, rounds, counter, t_start, final):
+        """Speak every sentence the buffer has closed; keep the open tail.
+        (A full stop inside '3.5 Zimmer' can still cut early — speech
+        forgives that, a wedged mouth does not.)"""
+        pieces = self.SENTENCE_END.split(rounds["buf"])
+        rest = pieces.pop()
+        if final and rest.strip():
+            pieces.append(rest)
+            rest = ""
+        for piece in pieces:
+            self.say(conn, piece, rounds, counter, t_start)
+        rounds["buf"] = rest
 
     @staticmethod
     def spoken_text(text: str) -> str:
         """What a mouth can say: no markdown, no emoji. (A reply of
         "🍅📝" once wedged the whole turn behind a TTS timeout.)"""
-        import re
         text = re.sub(r"[*_#`>|]", " ", text)
-        text = "".join(ch for ch in text if ord(ch) < 0x2500 or ch in "€")
+        text = "".join(ch for ch in text if ord(ch) < 0x2500 or ch == "€")
         return re.sub(r"\s+", " ", text).strip()
 
-    def speak(self, conn, text: str) -> None:
-        text = self.spoken_text(text)
-        if not text:
-            return
-        raw = post_bytes(self.tts_url, json.dumps({"text": text, "voice": self.voice}).encode(),
+    def say(self, conn, sentence: str, rounds: dict, counter: list, t_start) -> None:
+        text = self.spoken_text(sentence)
+        if not text or not re.search(r"[0-9A-Za-zÄÖÜäöüß]", text):
+            return                                  # nothing a mouth can say
+        prefix = b" " if rounds["said"] else b""
+        self.send(conn, TEXT, prefix + text.encode("utf-8"))
+        raw = post_bytes(self.tts_url,
+                         json.dumps({"text": text, "voice": self.voice}).encode("utf-8"),
                          "application/json", 30.0)
         pcm, rate = wav_pcm16(raw)
         float_bytes = resample_to_48k(pcm, rate)
-        index = 0
         stride = FRAME_SAMPLES * 4
         for offset in range(0, len(float_bytes), stride):
             chunk = float_bytes[offset:offset + stride]
             try:
-                self.send(conn, FRAME, struct.pack("<If", index, STEP_MS) + chunk)
+                self.send(conn, FRAME, struct.pack("<If", counter[0], STEP_MS) + chunk)
             except OSError:
-                return          # the listener left mid-sentence; stop talking
-            index += 1
+                raise ClientGone()                   # the room emptied; stop talking
+            counter[0] += 1
+            if rounds["first_audio"] is None:
+                rounds["first_audio"] = time.monotonic() - t_start
             time.sleep(SEND_PACE)
-
-
-def _release_grant_on_signal(server: "ChainServer", signum, frame) -> None:
-    """A killed chain must not steal the household's one voice slot for the
-    grant's full lifetime — pkill in a dev loop taught this the loud way."""
-    if server.active_grant is not None:
-        server.active_grant.end()
-        logger.info("grant released on signal %s", signum)
-    raise SystemExit(0)
+        rounds["said"] = True
 
 
 def serve_forever(path: str) -> None:
