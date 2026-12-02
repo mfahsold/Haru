@@ -74,7 +74,9 @@ PERSONA = os.environ.get("CHAIN_PERSONA") or (
     "ohne Werkzeugaufruf ist ein verlorenes Gedächtnis. Gefragt nach deinen "
     "Fähigkeiten: du hörst zu, merkst dir Dinge, schreibst und liest Notizen, "
     "suchst im Web und fragst das Tor nach der Energie — und du rufst die "
-    "Werkzeuge wirklich auf, die du erwähnst."
+    "Werkzeuge wirklich auf, die du erwähnst. Sprich nur über Wissen und "
+    "Werkzeugergebnisse, die wirklich vorliegen: ohne Werkzeugaufruf hat keine "
+    "Recherche stattgefunden, auch wenn du die Antwort weißt."
 )
 
 
@@ -702,10 +704,12 @@ class ChainServer:
             # "Kannst du im Internet recherchieren?" asks about abilities,
             # not for a search. A forced tool there costs 45 s and lies.
             body = {"model": self.model, "messages": messages,
-                    "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320"))}
+                    "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320")),
+                    "temperature": float(os.environ.get("CHAIN_TEMPERATURE", "0.0"))}
         else:
             body = {"model": self.model, "messages": messages,
                     "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320")),
+                    "temperature": float(os.environ.get("CHAIN_TEMPERATURE", "0.0")),
                     "tools": TOOL_SCHEMAS,
                     "tool_choice": ({"type": "function", "function": {"name": forced}}
                                     if forced else "auto")}

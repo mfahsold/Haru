@@ -180,3 +180,40 @@ class FramingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionRobustnessTests(unittest.TestCase):
+    """Regressions the 2026-12-02 model A/B probe exposed."""
+
+    def test_empty_audio_does_not_kill_worker_contract(self):
+        import inspect
+        from haru_mlx import asr_worker
+        source = inspect.getsource(asr_worker.main)
+        self.assertIn("if not raw:", source)
+        self.assertLess(source.index("if not raw:"),
+                        source.index("np.frombuffer"))
+
+    def test_persona_forbids_invented_research(self):
+        self.assertIn("ohne Werkzeugaufruf", chain.PERSONA)
+        self.assertIn("keine", chain.PERSONA)
+        self.assertIn("Recherche", chain.PERSONA)
+
+    def test_temperature_is_explicitly_forwarded(self):
+        import io, json
+        from unittest import mock
+        captured = {}
+        class FakeResponse(io.BytesIO):
+            headers = {"Content-Type": "application/json"}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+        def fake_urlopen(request, timeout=0):
+            captured.update(json.loads(request.data))
+            return FakeResponse(json.dumps({
+                "choices": [{"message": {"content": ""}}]
+            }).encode())
+        server = chain.ChainServer("/unused")
+        rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            server._stream_round(None, {"model": "probe", "messages": [],
+                                       "temperature": 0.0}, rounds, [0], 0.0)
+        self.assertEqual(captured["temperature"], 0.0)

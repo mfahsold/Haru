@@ -141,12 +141,17 @@ def main(argv=None):
         raw = read_exactly(stdin, length)
         if raw is None:
             return 0
-        pcm = np.frombuffer(raw, dtype="<f4")
-        try:
-            text = (say(pcm) or "").strip()
-        except Exception as error:  # never take the conversation down with us
-            sys.stderr.write("asr_worker: %r\n" % (error,))
+        # a WebSocket client can send an empty/no-frame utterance; keep the
+        # worker alive instead of dying on a numpy shape error.
+        if not raw:
             text = ""
+        else:
+            try:
+                pcm = np.frombuffer(raw, dtype="<f4")
+                text = (say(pcm) or "").strip()
+            except Exception as error:  # never take the conversation down with us
+                sys.stderr.write("asr_worker: %r\n" % (error,))
+                text = ""
         stdout.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
         stdout.flush()
 
