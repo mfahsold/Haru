@@ -37,8 +37,22 @@ else
   CHAIN_SOCKET="$SOCK" "$PY" -u -m haru_mlx.chain >>"$LOG" 2>&1 &
 fi
 
-for _ in $(seq 1 12); do [[ -S "$SOCK" ]] && break; sleep 1; done
-[[ -S "$SOCK" ]] || { echo "server socket fehlt: $SOCK (siehe $LOG)"; exit 1; }
+# Readiness = a CONNECTABLE socket, not an existing file: a killed server
+# leaves its corpse in $TMPDIR, and -S alone let the client dial the dead
+# file while the fresh server was still binding (2026-12-02, the readiness
+# race that fed our own cleanup pkill a healthy child).
+READY=""
+for _ in $(seq 1 15); do
+  if .venv/bin/python - "$SOCK" <<'PYX' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1)
+s.connect(sys.argv[1])
+PYX
+  then READY=1; break; fi
+  sleep 1
+done
+[[ -n "$READY" ]] || { echo "server antwortet nicht auf $SOCK (siehe $LOG)"; exit 1; }
 
 "$CLIENT" --socket "$SOCK" "$@" || true
 pkill -f "haru_mlx.chain|haru_mlx.native" 2>/dev/null || true

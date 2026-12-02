@@ -843,6 +843,11 @@ def serve_forever(path: str) -> None:
         os.unlink(path)
     except FileNotFoundError:
         pass
+    import atexit
+    # whoever ends us (signal, exception, the friendlier SystemExit), the
+    # socket file must not outlive the listener — a corpse in the path is
+    # how a readiness check starts a war with pkill (2026-12-02)
+    atexit.register(lambda: os.path.exists(path) and os.unlink(path))
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(path)
     listener.listen(1)

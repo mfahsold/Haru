@@ -1,7 +1,13 @@
-chain 2026-12-01 22:01:45,322 INFO chain listening on /var/folders/h8/831fxhfd4x1dst4hfgj2g91w0000gn/T//voice.sock (brain jetson:bonsai-9b via http://127.0.0.1:8091/v1/chat/completions)
-chain 2026-12-01 22:01:45,554 INFO start: b'{"speak_first":false}'
-chain 2026-12-01 22:01:45,570 INFO gate: granted for 599 s (chain)
-chain 2026-12-01 22:02:00,744 INFO turn: asr 2.52s brain 1.95s tts 1.53s
-chain 2026-12-01 22:02:16,385 INFO turn: asr 1.02s brain 3.73s tts 4.07s
-chain 2026-12-01 22:02:40,334 INFO turn: asr 1.47s brain 4.10s tts 4.57s
-chain 2026-12-01 22:02:49,960 INFO session ended
+chain 2026-12-02 09:41:23,739 INFO chain listening on /var/folders/h8/831fxhfd4x1dst4hfgj2g91w0000gn/T//voice.sock (brain jetson:bonsai-9b via http://127.0.0.1:8091/v1/chat/completions, ear local)
+asr_worker: warm-up 1.76 s
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/asr_worker.py", line 155, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/asr_worker.py", line 132, in main
+    sys.stdout.flush()
+BrokenPipeError: [Errno 32] Broken pipe
+Exception ignored in: <_io.TextIOWrapper name='<stdout>' mode='w' encoding='utf-8'>
+BrokenPipeError: [Errno 32] Broken pipe
