@@ -7,7 +7,7 @@ jobs on long turns.
 import numpy as np
 import pytest
 
-from haru_mlx.native import (
+from haru_mlx.haru_server import (
     CLIENT_SAMPLE_RATE,
     TURN_MAX_GAIN,
     TURN_TARGET_RMS,
@@ -193,7 +193,7 @@ class TestAsrDeadline:
     drop one transcript, not the conversation."""
 
     def _transcriber(self, monkeypatch, proc, timeout=0.2):
-        import haru_mlx.native as native
+        import haru_mlx.haru_server as native
         monkeypatch.setattr(native, "ASR_ANSWER_TIMEOUT_SECONDS", timeout)
         t = native.Transcriber()
         monkeypatch.setattr(t, "_spawn", lambda: setattr(t, "_proc", proc) or True)

@@ -103,7 +103,7 @@ used on devices without Metal.
 | `models/vibevoice_codec.py` | VibeVoice acoustic codec, streaming (Metal kernel for its depthwise convolutions, with an array fallback) |
 | `models/loaders.py`, `weights.py` | checkpoint loading; the tensor -> parameter mapping |
 | `session.py` | `DuplexSession`: one conversation |
-| `native.py` | the model server of the macOS app (a Unix socket) |
+| `haru_server.py` | the model server of the macOS app (a Unix socket) |
 | `run_inference.py` | offline inference |
 
 ## Tests
@@ -125,7 +125,7 @@ prompt, renews every `HARU_GATE_RENEW_S` seconds (default 60), and on any
 `410`/refusal ends the conversation with a spoken goodbye (the CLI client
 voices it via AVSpeechSynthesizer). `HARU_GATE_MODEL` is the alias the
 gate registered as `MODEL_VOICE`. A gate that cannot be reached is a
-"no". ASR runs in its own process (`python -m haru_mlx.asr_worker`) at
+"no". ASR runs in its own process (`python -m haru_mlx.asr_worker_process`) at
 utility QoS so a transcription can never stall the 133 ms frame loop.
 `HARU_ASR_DEBUG=/path.wav` dumps the last untranscribed utterance.
 
@@ -135,11 +135,11 @@ utility QoS so a transcription can never stall the 133 ms frame loop.
 |---|---|---|
 | `HARU_ASR_BACKEND` | `parakeet` | `parakeet` (English-tuned 0.6B) or `qwen3` (Qwen3-ASR 1.7B, 30+ languages including German) |
 | `HARU_ASR_REPO` | per backend | any Hugging Face repo the backend can load |
-| `HARU_ASR_PYTHON` | server's interpreter | interpreter that has the backend installed — `qwen3` needs `mlx-audio`, e.g. `~/Projects/fluxibri_core/scripts/local-llm/bonsai/.venv/bin/python` |
+| `HARU_ASR_PYTHON` | server's interpreter | interpreter that has the backend installed — `qwen3` needs `mlx-audio`, e.g. `~/Projects/fluxibri_core/workers/apple-text/.venv/bin/python` |
 | `HARU_ASR_LANG` | server's `--language` | language hint sent to the model (qwen3); empty lets it auto-detect |
 
     HARU_ASR_BACKEND=qwen3 HARU_ASR_PYTHON=…/bonsai/.venv/bin/python \
-      .venv/bin/python -m haru_mlx.native --language de …
+      .venv/bin/python -m haru_mlx.haru_server --language de …
 
 Measured on an M2 Pro: 3 s of speech transcribe in 0.58 s warm (0.95 s
 cold) through the qwen3 backend; the worker stays at utility QoS either

@@ -12,7 +12,7 @@ test:  ## pytest without a checkpoint (no weights needed)
 verify: test import  ## the gate before a commit
 
 import:  ## the module imports from the installed package, assets resolve
-	cd haru_mlx && $(PY) -c "import haru_mlx.native as n; n.bundled_assets(); print('assets ok')"
+	cd haru_mlx && $(PY) -c "import haru_mlx.haru_server as n; n.bundled_assets(); print('assets ok')"
 
 server:  ## start the voice server exactly like talk.sh does
 	./talk.sh

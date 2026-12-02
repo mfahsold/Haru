@@ -214,9 +214,14 @@ everything from the package root so it cannot come back).
 
 Session logs: `voice-server.log` (current), one generation old in
 `.1`. The chain's log carries each turn as one line — `turn: asr 0.50s
-brain 2.80s tts 3.36s` — plus the drop line when the ear heard no words
-(a silent swallow once hid a sample-rate bug for a whole session). The
-retired `--native` server keeps its old, longer log style.
+brain 2.80s first-audio 1.10s total 5.20s | du: … | günther: …` — plus the
+search query and the drop line when the ear heard no words (a silent swallow
+once hid a sample-rate bug for a whole session). The retired `--native`
+server keeps its old, longer log style.
+
+`./talk.sh --debug` additionally shows the microphone trigger numbers when a
+turn opens (or set `FLUXIBRI_DEBUG=1`). Without it the household terminal
+only shows the transcript, the answer, and the power status.
 
 Two external facts worth knowing: Parakeet ASR returns empty text on CPU
 (the GPU stays the default; a turn is capped at 15 s so its slice stays
@@ -234,7 +239,7 @@ For testing without a mic, `scripts/voice_probe.py` in the fluxibri_core
 repo drives the server directly and saves the spoken reply as a wav you can
 play back with `afplay`.
 
-## The split chain: `python -m haru_mlx.chain`
+## The split chain: `python -m haru_mlx.guenther`
 
 The end-to-end speech model left the path (fluxibri_core/docs/decisions.md,
 "the voice chain splits", 2026-12-01). The same Swift client now talks to a

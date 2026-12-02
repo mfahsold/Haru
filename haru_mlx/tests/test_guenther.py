@@ -10,7 +10,7 @@ import socket
 import struct
 import unittest
 
-from haru_mlx import chain
+from haru_mlx import guenther as chain
 
 
 def floats(values):
@@ -112,6 +112,27 @@ class ToolIntentTests(unittest.TestCase):
         self.assertIn("Gemerkt", clean)
 
 
+class SearchQueryFromRequestTests(unittest.TestCase):
+    def test_topic_survives_the_polite_wrapper(self):
+        self.assertEqual(
+            chain.search_query_from_request(
+                "Kannst du recherchieren, was es für Weihnachtsmärkte in Hamburg gibt?"),
+            "Weihnachtsmärkte Hamburg")
+        self.assertEqual(
+            chain.search_query(
+                chain.search_query_from_request(
+                    "kannst du im internet nach informationen zur balkonsola suchen?")),
+            "Balkonkraftwerk")
+        self.assertEqual(
+            chain.search_query_from_request(
+                "Kannst du im Internet nach Weihnachtsmärkten in Hamburg 2026 suchen?"),
+            "Weihnachtsmärkten Hamburg 2026")
+
+    def test_elliptical_order_has_no_fake_topic(self):
+        self.assertEqual(chain.search_query_from_request(
+            "Kannst du etwas im Internet?"), "")
+
+
 class SentencePumpTests(unittest.TestCase):
     """The streaming split: closed sentences go to the mouth, the open
     tail waits. Pure regex behaviour, no sockets involved."""
@@ -164,6 +185,50 @@ class FieldBugRegressionTests(unittest.TestCase):
         ):
             self.assertTrue(self.server._is_web_request(text), text)
             self.assertEqual(self.server._tool_for_turn(text), "web_search", text)
+
+    def test_research_question_without_the_word_internet_still_searches(self):
+        # field log 2026-12-02: this exact sentence reached the capability
+        # branch and was answered from memory instead of with a web search
+        for text in (
+            "kannst du recherchieren, was es für weihnachtsmärkte in hamburg gibt?",
+            "kannst du nach weihnachtsmärkten in hamburg suchen?",
+            "kannst du herausfinden, wie viele weihnachtsmärkte es in hamburg gibt?",
+        ):
+            self.assertTrue(self.server._is_web_request(text), text)
+            self.assertEqual(self.server._tool_for_turn(text), "web_search", text)
+
+    def test_bare_can_you_search_is_still_a_capability_question(self):
+        for text in ("kannst du suchen?", "kannst du mal suchen?",
+                     "kannst du im internet recherchieren?",
+                     "kannst du im netz suchen?"):
+            self.assertFalse(self.server._is_web_request(text), text)
+            self.assertEqual(self.server._tool_for_turn(text), "", text)
+
+    def test_direct_search_skips_tool_decision_round(self):
+        # A clearly spelled-out web order should not need a 9B round trip to
+        # produce the same JSON we already know how to construct.
+        server = self.server if hasattr(self, "server") else chain.ChainServer("/unused")
+        spoken, calls, bodies = [], [], []
+        def fake_say(conn, text, rounds, counter, t_start, record=True):
+            spoken.append((text, record))
+            if record:
+                rounds["text"] = (rounds["text"] + " " + text).strip()
+        server.say = fake_say
+        server.run_tool = lambda name, args: calls.append((name, args)) or "treffer"
+        def fake_stream(conn, body, rounds, counter, t_start, on_tool=None):
+            bodies.append(body)
+            rounds["text"] = "Es gibt viele Märkte."
+            return rounds["text"], []
+        server._stream_round = fake_stream
+        answer, _ = server.think_speak(
+            None, "Kannst du recherchieren, was es für Weihnachtsmärkte in Hamburg gibt?", 0.0)
+        self.assertEqual(calls, [("web_search", {"query": "Weihnachtsmärkte Hamburg",
+                                                 "max_results": 5})])
+        self.assertIn(("Ich schaue kurz im Netz.", False), spoken)
+        self.assertEqual(bodies[0]["messages"][-1]["role"], "tool")
+        self.assertNotIn("tools", bodies[0])
+        self.assertIn("Es gibt", answer)
+        self.assertNotIn("Ich schaue", answer)
 
     def test_real_capability_question_stays_cheap(self):
         for text in (
@@ -234,7 +299,7 @@ class SessionRobustnessTests(unittest.TestCase):
 
     def test_empty_audio_does_not_kill_worker_contract(self):
         import inspect
-        from haru_mlx import asr_worker
+        from haru_mlx import asr_worker_process as asr_worker
         source = inspect.getsource(asr_worker.main)
         self.assertIn("if not raw:", source)
         self.assertLess(source.index("if not raw:"),
@@ -278,7 +343,7 @@ class SessionRobustnessTests(unittest.TestCase):
             def __exit__(self, *args): return False
         spoken = []
         server = chain.ChainServer("/unused")
-        server.say = lambda conn, text, *args: spoken.append(text)
+        server.say = lambda conn, text, *args, **kwargs: spoken.append(text)
         rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(json.dumps(body).encode())):
@@ -293,7 +358,7 @@ class SessionRobustnessTests(unittest.TestCase):
     def test_web_capability_does_not_leak_tool_names_into_speech(self):
         spoken = []
         server = chain.ChainServer("/unused")
-        server.say = lambda conn, text, *args: spoken.append(text)
+        server.say = lambda conn, text, *args, **kwargs: spoken.append(text)
         answer, _ = server.think_speak(None, "Kannst du im Internet recherchieren?", 0.0)
         self.assertEqual(answer, "Ja, ich kann im Internet suchen. Was möchtest du wissen?")
         self.assertEqual(spoken, [answer])
@@ -315,7 +380,7 @@ class SessionRobustnessTests(unittest.TestCase):
             def __exit__(self, *args): return False
         spoken = []
         server = chain.ChainServer("/unused")
-        server.say = lambda conn, text, *args: spoken.append(text)
+        server.say = lambda conn, text, *args, **kwargs: spoken.append(text)
         rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(b"".join(events))):
@@ -324,6 +389,32 @@ class SessionRobustnessTests(unittest.TestCase):
                                        "function": {"name": "web_search"}}},
                 rounds, [0], 0.0)
         self.assertIn("Ich suche", content)
+        self.assertEqual(calls[0]["function"]["name"], "web_search")
+        self.assertEqual(rounds["buf"], "")
+        self.assertEqual(spoken, [])
+
+    def test_streaming_tool_round_never_speaks_a_preamble_in_auto_mode(self):
+        import io
+        from unittest import mock
+        events = [
+            b'data: {"choices":[{"delta":{"content":"Gerne! Ich schaue."}}]}\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x",'
+            b'"function":{"name":"web_search","arguments":"{}\"}}]}}]}\n',
+            b'data: [DONE]\n',
+        ]
+        class FakeResponse(io.BytesIO):
+            headers = {"Content-Type": "text/event-stream"}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+        spoken = []
+        server = chain.ChainServer("/unused")
+        server.say = lambda conn, text, *args, **kwargs: spoken.append(text)
+        rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(b"".join(events))):
+            content, calls = server._stream_round(
+                None, {"tool_choice": "auto"}, rounds, [0], 0.0)
+        self.assertIn("Gerne", content)
         self.assertEqual(calls[0]["function"]["name"], "web_search")
         self.assertEqual(rounds["buf"], "")
         self.assertEqual(spoken, [])

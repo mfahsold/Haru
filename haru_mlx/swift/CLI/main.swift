@@ -1,5 +1,5 @@
 // Command-line client for the model server
-// (python -m haru_mlx.native). Uses the server's
+// (python -m haru_mlx.haru_server). Uses the server's
 // default card and the voice given with --voice; on exit it prints the reply
 // latency and where it went.
 
@@ -17,6 +17,7 @@ struct Options {
     var listDevices = false
     var halfDuplex = true
     var guidance: Double? = nil
+    var debug = ProcessInfo.processInfo.environment["FLUXIBRI_DEBUG"] == "1"
 
     static func parse() -> Options {
         var o = Options()
@@ -34,9 +35,10 @@ struct Options {
             case "--half-duplex": o.halfDuplex = true
             case "--full-duplex": o.halfDuplex = false
             case "--guidance": o.guidance = Double(args.next()!)
+            case "--debug": o.debug = true
             default:
                 print("usage: haru-client [--voice FILE] [--socket PATH] [--input NAME] [--output NAME] "
-                    + "[--buffer-ms 2] [--margin-ms 15] [--seconds N] [--list-devices] [--half-duplex|--full-duplex] [--guidance 1.5]")
+                    + "[--buffer-ms 2] [--margin-ms 15] [--seconds N] [--list-devices] [--half-duplex|--full-duplex] [--guidance 1.5] [--debug]")
                 exit(2)
             }
         }
@@ -67,7 +69,8 @@ final class LiveView {
     /// Last lines shown for the Günther reply.
     private let replyMaxLines = 4
     /// Lines shown for ``du:``; longer transcripts are cut with ``...``.
-    private let userMaxLines = 2
+    /// Four lines fit a normal kitchen question without hiding its ending.
+    private let userMaxLines = 4
     private let userIndent = "    "
     private let replyIndent = "      "
 
@@ -89,6 +92,19 @@ final class LiveView {
         lock.lock(); defer { lock.unlock() }
         if replaceOnNextUser { userText = ""; replaceOnNextUser = false }
         userText = text
+        draw()
+    }
+
+    /// Write one diagnostic line without corrupting the redrawn block.
+    /// A bare print() while the cursor sits inside that block makes the next
+    /// redraw repeat the transcript (field log 2026-12-02: one sentence
+    /// appeared three times and looked like three ASR turns).
+    func log(_ text: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed else { return }
+        let up = drawnLines > 0 ? "\u{1B}[\(drawnLines)A" : ""
+        write(up + "\r\u{1B}[J" + text + "\n")
+        drawnLines = 0
         draw()
     }
 
@@ -114,10 +130,12 @@ final class LiveView {
         if !userText.isEmpty {
             let wrapped = wrap(userText, margin: userIndent.count)
             let truncated = wrapped.count > userMaxLines
-            let shown = Array(wrapped.prefix(userMaxLines))
-            lines.append("du:" + userIndent + shown[0])
+            // Long turns should show their END, not their first 72 chars:
+            // that is where a clipped word or an unintended second question
+            // becomes visible while Günther is still answering it.
+            let shown = Array(wrapped.suffix(userMaxLines))
+            lines.append("du:" + userIndent + (truncated ? "… " : "") + shown[0])
             for line in shown.dropFirst() { lines.append(userIndent + line) }
-            if truncated { lines.append(userIndent + "…") }
         }
         if reply.contains(where: { !$0.isWhitespace }) {
             let wrapped = wrap(reply, margin: replyIndent.count)
@@ -163,7 +181,7 @@ if options.listDevices {
 guard let inDevice = findDevice(options.input, input: true) else { fail("no input device \(options.input ?? "")") }
 guard let outDevice = findDevice(options.output, input: false) else { fail("no output device \(options.output ?? "")") }
 guard let conn = Connection(path: options.socket) else {
-    fail("cannot connect to \(options.socket): start the server first (python -m haru_mlx.chain)")
+    fail("cannot connect to \(options.socket): start the server first (python -m haru_mlx.guenther)")
 }
 
 guard let (assetsKind, _) = conn.readMessage(), assetsKind == Message.assets.rawValue else { fail("no assets") }
@@ -179,7 +197,7 @@ let handshake = DispatchSemaphore(value: 0)
 Thread.detachNewThread {
     if handshake.wait(timeout: .now() + 45) == .timedOut {
         FileHandle.standardError.write(("server did not answer within 45 s (stuck?); "
-            + "stop it with: pkill -f haru_mlx.native, then start it again\n").data(using: .utf8)!)
+            + "stop it with: pkill -f 'haru_mlx.guenther|haru_mlx.haru_server', then start it again\n").data(using: .utf8)!)
         exit(3)
     }
 }
@@ -296,9 +314,10 @@ Thread.detachNewThread {
         let turn = audio.turn
         if turn == .user && previous != .user {
             view.expectNewTurn()
-            // Evidence over guesswork: every turn open shows its numbers,
-            // so "noise opened a turn" or "my voice did not" is visible.
-            print("trigger: \(audio.triggerSnapshot)")
+            // Evidence over guesswork when debugging: every turn open shows
+            // its numbers, so "noise opened a turn" or "my voice did not" is
+            // visible. The household default keeps the terminal quiet.
+            if options.debug { view.log("trigger: \(audio.triggerSnapshot)") }
         }
         previous = turn
         var label: String

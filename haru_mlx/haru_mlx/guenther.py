@@ -1,6 +1,6 @@
 """The split voice chain: the model-free server behind the same client.
 
-``python -m haru_mlx.chain`` listens on the socket the Swift client already
+``python -m haru_mlx.guenther`` listens on the socket the Swift client already
 knows and answers it with *workers* instead of an end-to-end speech model:
 
     utterance  ->  ASR worker   (Pi 5, :8086, vosk de-0.21)
@@ -55,11 +55,13 @@ import wave
 
 from .gate import Grant
 
-logger = logging.getLogger("haru_mlx.chain")
+logger = logging.getLogger("haru_mlx.guenther")
 
 FRAME_SAMPLES = 4800            # 100 ms at 48 kHz, what the client's clock wants
 STEP_MS = 100.0
 SEND_PACE = 0.025               # frames leave at 4x realtime: buffer-friendly
+FINAL_MAX_TOKENS = 220          # one or two spoken sentences, no essay
+TOOL_CALL_MAX_TOKENS = 96       # a tool call is JSON, not a preamble
 IN_RATE = 48000                 # the client speaks 48 kHz float32
 ASR_RATE = 16000                # what Vosk wants to hear
 
@@ -156,6 +158,46 @@ def search_query(query: str) -> str:
                   flags=re.IGNORECASE)
     text = re.sub(r"\beinspeisu\b", "Einspeisung", text, flags=re.IGNORECASE)
     return text
+
+
+def search_query_from_request(heard: str) -> str:
+    """A usable web query even when a small model fumbles the tool call.
+
+    The routing decision is ours; the query text need not be. Keep the
+    user's topic, drop the polite wrapper and the search verb. If nothing
+    remains ("kannst du etwas im Internet?"), return empty and let the
+    model choose instead of searching for the word "etwas".
+    """
+    text = str(heard or "").strip()
+    modal = ChainServer.WEB_REQUEST_MODAL.search(text.lower())
+    if modal:
+        text = text[modal.end():]
+    match = re.search(r"\bnach\s+(.+?)\s+(?:suchen|recherchieren|googlen)\b",
+                      text, flags=re.IGNORECASE)
+    if not match:
+        match = re.search(r"\b(?:über|ueber)\s+(.+?)\s+"
+                          r"(?:suchen|recherchieren|googlen|herausfinden|"
+                          r"rausfinden|sagen)\b", text, flags=re.IGNORECASE)
+    if match:
+        text = match.group(1)
+    else:
+        text = ChainServer.WEB_SEARCH_VERB.sub(" ", text)
+        text = re.sub(r"\b(internet|web|netz)\b", " ", text,
+                      flags=re.IGNORECASE)
+    text = re.sub(r"\b(bitte|mal|mir|doch|einem|einen|einer|"
+                  r"informationen|information|infos?|"
+                  r"etwas|was|es|gibt|für|im|in|zum|zur|zu|dem|den|"
+                  r"der|die|das)\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(was|wie)\s+es\s+(?:gibt|ist)\b", " ", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"^(?:wie|was)\s+(?:viele|viel|ist|sind)\s+", " ",
+                  text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+(?:ist|sind|gibt)\s*$", "", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"\b(internet|web|netz)\b", " ", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"[?,!.]", " ", text)
+    return " ".join(text.split())
 
 
 def web_search(query: str, max_results: int = 5) -> str:
@@ -321,7 +363,7 @@ def resample_to_48k(pcm: bytes, rate: int) -> bytes:
 
 
 class LocalEar:
-    """Parakeet on this machine's GPU, in the worker process native.py used.
+    """Parakeet on this machine's GPU, in the worker process the upstream server uses.
 
     The protocol is the worker's own: u32 LE byte length, then that many
     float32 mono samples at 48 kHz, and one JSON line back. The deadline is
@@ -360,7 +402,7 @@ class LocalEar:
             return True
         try:
             self.proc = subprocess.Popen(
-                [sys.executable, "-m", "haru_mlx.asr_worker"],
+                [sys.executable, "-m", "haru_mlx.asr_worker_process"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 # Ctrl+C in talk.sh's foreground must not traceback through
                 # the worker's pipes; the parent's exit closes them anyway
@@ -566,16 +608,24 @@ class ChainServer:
             self._last_answered = (heard, time.monotonic())
             self.history.append(("user", heard))
             self.history.append(("assistant", answer))
-        logger.info("turn: asr %.2fs first-audio %.2fs total %.2fs | %s",
-                    t_asr, first_audio if first_audio is not None else -1,
-                    time.monotonic() - t1, answer[:70].replace("\n", " "))
+        elapsed = time.monotonic()
+        logger.info("turn: asr %.2fs brain %.2fs first-audio %.2fs total %.2fs | "
+                    "du: %s | günther: %s",
+                    t_asr, elapsed - t1,
+                    first_audio if first_audio is not None else -1,
+                    elapsed - t0,
+                    heard[:120].replace("\n", " "),
+                    answer[:70].replace("\n", " "))
         return True
 
     # -- tools --------------------------------------------------------------
     def run_tool(self, name: str, args: dict) -> str:
         try:
             if name == "web_search":
-                return web_search(args.get("query", ""), int(args.get("max_results", 5)))
+                query = args.get("query", "")
+                result = web_search(query, int(args.get("max_results", 5)))
+                logger.info("web_search query=%r -> %d chars", query, len(result))
+                return result
             if name == "web_fetch":
                 return web_fetch(args.get("url", ""))
             if name == "power_status":
@@ -679,6 +729,11 @@ class ChainServer:
         r"\b(kannst du|kannste|koenntest du|könntest du|wuerdest du|würdest du|"
         r"koennen sie|können sie)\b")
     WEB_PLACE = re.compile(r"\b(internet|web|netz)\b")
+    WEB_SEARCH_VERB = re.compile(
+        r"\b(recherchier\w*|googl\w*|herausfind\w*|rausfind\w*|such\w*)\b")
+    WEB_REQUEST_FILLER = frozenset(
+        "aber bitte das dem den der die ein eine einen im in internet web netz "
+        "mal mir doch von vom zu zum zur über ueber und oder".split())
     # "etwas/was", a named topic after "nach", or explicit information.
     # "kannst du im Internet recherchieren?" has none: it asks about a
     # capability. "kannst du etwas im Internet?" is an elliptical ORDER,
@@ -703,17 +758,31 @@ class ChainServer:
 
     @classmethod
     def _is_web_request(cls, lowered: str) -> bool:
-        """A modal internet phrase is only a capability question until it
-        names the thing to do/find. This distinction keeps "kannst du im
-        Internet recherchieren?" cheap and lets "kannst du etwas im
-        Internet?" actually reach the tool."""
-        if not cls.WEB_REQUEST_MODAL.search(lowered):
+        """A polite question is an order once it names the work or topic.
+
+        "Kannst du im Internet recherchieren?" asks about an ability and stays
+        free. "Kannst du etwas im Internet?" and "Kannst du recherchieren,
+        was es ... gibt?" are real searches: the second one never even needs
+        the word "Internet" (field log 2026-12-02), and without this branch
+        it fell through to the capability guard and was answered as talk.
+        """
+        modal = cls.WEB_REQUEST_MODAL.search(lowered)
+        if not modal or re.match(r"^\s*was\s+kannst\b", lowered):
             return False
-        if not cls.WEB_PLACE.search(lowered):
+        place = cls.WEB_PLACE.search(lowered)
+        obj = cls.WEB_REQUEST_OBJECT.search(lowered)
+        if place and obj:
+            return True
+        verb = cls.WEB_SEARCH_VERB.search(lowered)
+        if not verb:
             return False
-        if re.match(r"^\s*was\s+kannst\b", lowered):
-            return False
-        return bool(cls.WEB_REQUEST_OBJECT.search(lowered))
+        # A bare "kannst du suchen?" is still a capability question. Any
+        # content word outside the modal, verb and grammatical filler is a
+        # topic the user wants researched.
+        outside = lowered[modal.end():verb.start()] + " " + lowered[verb.end():]
+        words = re.findall(r"[a-zäöüß]+", outside)
+        return any(len(word) >= 3 and word not in cls.WEB_REQUEST_FILLER
+                   for word in words)
 
     def _tool_for_turn(self, lowered: str) -> str:
         forced = next((tool for verbs, tool in self.STRONG_INTENTS
@@ -789,14 +858,56 @@ class ChainServer:
                                     if forced else "auto")}
         rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
         counter = [0]
+        direct_query = search_query_from_request(heard) if forced == "web_search" else ""
+        if direct_query and self._is_web_request(lowered):
+            # The user already dictated the search. Do not spend a 9B tool
+            # round translating their sentence into the same call we can
+            # make deterministically; speak the network filler, search, and
+            # spend the model's time only on the answer.
+            tool_call = {
+                "id": "voice-direct-search",
+                "type": "function",
+                "function": {"name": "web_search",
+                             "arguments": json.dumps({"query": direct_query,
+                                                      "max_results": 5})},
+            }
+            messages.append({"role": "assistant", "content": None,
+                             "tool_calls": [tool_call]})
+            self.say(conn, "Ich schaue kurz im Netz.", rounds, counter, t_start,
+                     record=False)
+            messages.append({
+                "role": "tool", "tool_call_id": tool_call["id"],
+                "content": self.run_tool("web_search", {"query": direct_query,
+                                                         "max_results": 5})})
+            logger.info("tools: web_search (direct query)")
+            body.pop("tools", None)
+            body.pop("tool_choice", None)
+            body["max_tokens"] = min(
+                int(os.environ.get("CHAIN_MAX_TOKENS", "320")), FINAL_MAX_TOKENS)
+            # No tool-decision round: the direct result is in the messages.
+            self._stream_round(conn, body, rounds, counter, t_start)
+            return rounds["text"].strip(), rounds["first_audio"]
+        elif forced:
+            # A forced call needs its JSON, not a paragraph beforehand.
+            body["max_tokens"] = min(int(body["max_tokens"]), TOOL_CALL_MAX_TOKENS)
         for _round in range(4):
-            content, calls = self._stream_round(conn, body, rounds, counter, t_start)
+            announced = []
+
+            def announce_tool(call, announced=announced):
+                name = (call.get("function") or {}).get("name", "")
+                if name in ("web_search", "web_fetch") and not announced:
+                    # Spoken once, after the model has committed to the real
+                    # call. It is stage direction and stays out of the answer.
+                    self.say(conn, "Ich schaue kurz im Netz.", rounds, counter, t_start,
+                             record=False)
+                    announced.append(name)
+
+            content, calls = self._stream_round(
+                conn, body, rounds, counter, t_start, on_tool=announce_tool)
             if not calls:
                 return rounds["text"].strip(), rounds["first_audio"]
             messages.append({"role": "assistant", "content": content or None,
                              "tool_calls": calls})
-            # the voice budget for the final sentence stays deliberately small
-            body["max_tokens"] = min(int(body["max_tokens"]), 160)
             names = []
             for call in calls:
                 function = call.get("function") or {}
@@ -804,27 +915,34 @@ class ChainServer:
                     args = json.loads(function.get("arguments") or "{}")
                 except ValueError:
                     args = {}
-                names.append(function.get("name", "?"))
-                if function.get("name") in ("web_search", "web_fetch"):
-                    # seconds of silence on a VOICE channel read as a crash.
-                    # The Swift client ignores TOOL_CALL frames (it never
-                    # learned type 6), so the honest signal is a short
-                    # spoken one — filler stays OUT of rounds["text"], it
-                    # is stage direction, not the answer.
-                    self.say(conn, "Ich schaue kurz im Netz.", rounds, counter, t_start)
+                name = function.get("name", "")
+                names.append(name or "?")
+                if name == "web_search" and not str(args.get("query", "")).strip():
+                    # A forced tool is our decision; make sure the call also
+                    # carries the topic instead of searching for nothing.
+                    args["query"] = search_query_from_request(heard)
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
-                                 "content": self.run_tool(function.get("name", ""), args)})
+                                 "content": self.run_tool(name, args)})
             logger.info("tools: %s", ", ".join(names))
             # the tool menu CLOSES after its round: field-tested, a 9b left
             # in "auto" went note_list→note_write→note_write through an
             # internet question — 45 s of tool shopping on a voice channel.
             body.pop("tools", None)
             body.pop("tool_choice", None)
+            body["max_tokens"] = min(
+                int(os.environ.get("CHAIN_MAX_TOKENS", "320")), FINAL_MAX_TOKENS)
         return rounds["text"].strip(), rounds["first_audio"]
 
-    def _stream_round(self, conn, body: dict, rounds: dict, counter: list, t_start):
+    def _stream_round(self, conn, body: dict, rounds: dict, counter: list, t_start,
+                      on_tool=None):
         """One SSE round. A non-event reply (older engine behind the gate)
-        degrades to the old one-shot path instead of breaking the voice."""
+        degrades to the old one-shot path instead of breaking the voice.
+
+        ``on_tool`` is called for each assembled call before execution. The
+        network filler waits for that moment: in the field the model's tool
+        round itself took ~9 s, so speaking "Ich schaue ..." before the call
+        left the user listening to silence all over again.
+        """
         request = urllib.request.Request(
             self.chat_url, data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"})
@@ -840,6 +958,9 @@ class ChainServer:
                 # competing announcements; only the tool round is silent.
                 if text and not calls:
                     self.say(conn, text, rounds, counter, t_start)
+                for call in calls:
+                    if on_tool:
+                        on_tool(call)
                 return text, calls
             parts = []
             by_index = {}
@@ -847,7 +968,7 @@ class ChainServer:
             # same response. Hold that text back until we know whether this
             # round actually called a tool; otherwise the mouth would promise
             # a search before the tool has even run.
-            hold_text = isinstance(body.get("tool_choice"), dict)
+            hold_text = "tool_choice" in body or bool(body.get("tools"))
             for raw in response:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
@@ -877,10 +998,19 @@ class ChainServer:
                         slot["function"]["name"] += fn["name"]
                     if fn.get("arguments"):
                         slot["function"]["arguments"] += fn["arguments"]
-            if hold_text and not by_index:
-                rounds["buf"] += "".join(parts)
-            self.pump_sentences(conn, rounds, counter, t_start, final=True)
-        return "".join(parts), [by_index[k] for k in sorted(by_index)]
+            calls = [by_index[k] for k in sorted(by_index)]
+            if calls:
+                # The tool wins. Any prose streamed beside its call was a
+                # preamble/announcement and must stay out of the mouth;
+                # on_tool supplies the one honest stage direction instead.
+                for call in calls:
+                    if on_tool:
+                        on_tool(call)
+            else:
+                if hold_text:
+                    rounds["buf"] += "".join(parts)
+                self.pump_sentences(conn, rounds, counter, t_start, final=True)
+        return "".join(parts), calls
 
     SENTENCE_END = re.compile(r"(?<=[.!?…])[\"\"')\]]*\s+")
 
@@ -905,16 +1035,18 @@ class ChainServer:
         text = "".join(ch for ch in text if ord(ch) < 0x2500 or ch == "€")
         return re.sub(r"\s+", " ", text).strip()
 
-    def say(self, conn, sentence: str, rounds: dict, counter: list, t_start) -> None:
+    def say(self, conn, sentence: str, rounds: dict, counter: list, t_start,
+            record: bool = True) -> None:
         text = self.spoken_text(sentence)
         if not text or not re.search(r"[0-9A-Za-zÄÖÜäöüß]", text):
             return                                  # nothing a mouth can say
         prefix = b" " if rounds["said"] else b""
-        # the mouth delivered it — the ANSWER must learn it too: rounds["text"]
-        # feeds history, the echo window and the turn log. The streaming
-        # rewrite leaked this (probe 2026-12-02: audio played, the returned
-        # answer stayed '', context died silently for a whole session).
-        rounds["text"] = (rounds["text"] + " " + text) if rounds["said"] else text
+        # The mouth delivered it; the ANSWER must learn it too. rounds["text"]
+        # feeds history, the echo window and the turn log. Stage directions
+        # ("Ich schaue kurz im Netz.") must not become part of that answer:
+        # otherwise Günther remembers announcing a search as his reply.
+        if record:
+            rounds["text"] = (rounds["text"] + " " + text) if rounds["said"] else text
         rounds["said"] = True
         self.send(conn, TEXT, prefix + text.encode("utf-8"))
         raw = post_bytes(self.tts_url,

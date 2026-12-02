@@ -12,7 +12,9 @@ build/
 haru/haru/assets/voices/
 haru_mlx/haru_mlx/assets/voices/
 
-# local runs and private audio (never commit recordings)
-haru-server.log*
-haru.sock
+# local runs and private audio (never commit recordings or live logs)
+*.log
+*.log.*
+*.sock
 audio/
+tasks/memory/

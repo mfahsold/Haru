@@ -37,7 +37,7 @@ def test_only_declared_dependencies_are_used():
     for path in files:
         third_party = {name for name in module_names(path) if name not in sys.stdlib_module_names}
         assert not third_party & FORBIDDEN, f"{path.name} imports {sorted(third_party & FORBIDDEN)}"
-        allowed = ALLOWED_ASR_HELPER if path.name == "asr_worker.py" else ALLOWED
+        allowed = ALLOWED_ASR_HELPER if path.name == "asr_worker_process.py" else ALLOWED
         assert third_party <= allowed, f"{path.name} imports undeclared {sorted(third_party - allowed)}"
 
 
@@ -51,6 +51,6 @@ def test_pure_modules_import_without_mlx(module):
 
 
 def test_commands_import_without_mlx():
-    code = "import sys; sys.modules['mlx'] = None; import haru_mlx.native, haru_mlx.run_inference"
+    code = "import sys; sys.modules['mlx'] = None; import haru_mlx.haru_server, haru_mlx.run_inference"
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=PACKAGE.parent)
     assert result.returncode == 0, result.stderr

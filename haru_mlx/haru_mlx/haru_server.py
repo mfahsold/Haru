@@ -1,6 +1,6 @@
 """Local socket server for native clients that do their own audio I/O (the macOS app).
 
-    python -m haru_mlx.native [--socket PATH]
+    python -m haru_mlx.haru_server [--socket PATH]
 
 The client owns the microphone and the speakers; this process runs the model.
 One client at a time, over a Unix socket on the same machine, so the transport
@@ -71,7 +71,7 @@ from .frames import Frame
 from .hub import DEFAULT_REPO
 from .prompt import card_templates, render_card
 
-logger = logging.getLogger("haru_mlx.native")
+logger = logging.getLogger("haru_mlx.haru_server")
 
 CLIENT_SAMPLE_RATE = 48_000
 AUDIO, START, PREPARE, UTTERANCE = 0x01, 0x02, 0x03, 0x04
@@ -196,7 +196,7 @@ def normalize_utterance(pcm_48k: np.ndarray) -> tuple[np.ndarray, float]:
 
 
 class Transcriber:
-    """ASR through one helper process (``haru_mlx.asr_worker``).
+    """ASR through one helper process (``haru_mlx.asr_worker_process``).
 
     Keeping Parakeet out of this process is the whole design: the in-process
     version held the GIL through its generate loop and starved the Haru
@@ -226,7 +226,7 @@ class Transcriber:
                 filter(None, [root, env.get("PYTHONPATH", "")]))
         try:
             self._proc = subprocess.Popen(
-                [python, "-m", "haru_mlx.asr_worker"],
+                [python, "-m", "haru_mlx.asr_worker_process"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=env,
             )

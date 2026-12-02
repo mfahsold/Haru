@@ -1,12 +1,12 @@
 // Unix-socket protocol of the model server
-// (python -m haru_mlx.native): a type byte, a
+// (python -m haru_mlx.haru_server): a type byte, a
 // little-endian u32 payload length, then the payload.
 
 import Darwin
 import Foundation
 
 /// The voice server's socket in this user's temporary directory ($TMPDIR), as
-/// `python -m haru_mlx.chain` defaults to. Named for the function, not for
+/// `python -m haru_mlx.guenther` defaults to. Named for the function, not for
 /// any model: the chain behind it (ASR/brain/TTS) has changed once already.
 let defaultSocket = (NSTemporaryDirectory() as NSString).appendingPathComponent("voice.sock")
 

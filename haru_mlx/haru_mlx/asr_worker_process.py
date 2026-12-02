@@ -1,6 +1,6 @@
 """Stand-alone ASR worker: one process so Parakeet cannot freeze the frame loop.
 
-Running Parakeet inside haru_mlx.native looked free and was not: its
+Running Parakeet inside haru_mlx.haru_server looked free and was not: its
 generate loop evaluates MLX arrays under the GIL, and the Haru worker thread
 starved — measured as a 13 s stall in the middle of a live conversation
 (2026-11-30, this host). In its own process the audio pipeline keeps its
@@ -14,9 +14,9 @@ Protocol on stdin/stdout, one job at a time (the caller holds the lock):
     out  one JSON line: {"text": "..."}; the first line after startup is
          {"ok": true} once the model is loaded
 
-Started by haru_mlx.native.Transcriber; runnable by hand for debugging:
+Started by haru_mlx.haru_server.Transcriber; runnable by hand for debugging:
 
-    python -m haru_mlx.asr_worker <utterance.raw
+    python -m haru_mlx.asr_worker_process <utterance.raw
 """
 
 from __future__ import annotations
@@ -82,7 +82,7 @@ if os.environ.get("HARU_ASR_CPU", "") == "1":
     # Opt-in only: Parakeet on CPU returns empty text (measured 2026-12-01),
     # and the qwen3 backend on CPU needs minutes per utterance. On the GPU the
     # transcription costs the realtime model a bounded slice per turn —
-    # bounded because native.py trims utterances to UTTERANCE_MAX_SECONDS.
+    # bounded because the upstream server trims utterances to UTTERANCE_MAX_SECONDS.
     _mx.set_default_device(_mx.cpu)
 
 

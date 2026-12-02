@@ -48,7 +48,7 @@ open build/Haru.app
 ```
 
 Allow microphone access when asked. The app starts the model server
-(`python -m haru_mlx.native`); the first launch downloads the model
+(`python -m haru_mlx.haru_server`); the first launch downloads the model
 (`higurashi-ai/Haru-4B`) from Hugging Face.
 
 Build the app on each Mac: it records the path of its Python when it is built,
@@ -95,7 +95,7 @@ USB microphone first and warns when the chosen devices add a lot of latency.
 |---|---|
 | `swiftc not found` when building | Install the Command Line Tools (step 1). |
 | `haru_mlx is not installed` when building | Create the environment (step 2), or pass `PYTHON=`. |
-| The app says the server could not start | The launch screen shows the server's output. Try `python -m haru_mlx.native` in a terminal. |
+| The app says the server could not start | The launch screen shows the server's output. Try `python -m haru_mlx.haru_server` in a terminal. |
 | No sound | Check the output in Settings: the app uses the device chosen there. |
 | Choppy playback | Raise the margin, use wired devices, and close heavy apps. |
 | "Unidentified developer" warning | Build the app on that Mac instead of copying it. |
@@ -106,7 +106,7 @@ USB microphone first and warns when the chosen devices add a lot of latency.
 default card and the voice clip you pass; on exit it prints the reply latency.
 
 ```bash
-python -m haru_mlx.native            # in one terminal; wait for "ready on ..."
+python -m haru_mlx.haru_server            # in one terminal; wait for "ready on ..."
 .build/haru-client --list-devices
 .build/haru-client --voice voice.wav --input "MacBook Pro Microphone" --output "MacBook Pro Speakers"
 ```
@@ -120,7 +120,7 @@ default).
 
 The app and the client do the audio I/O with Core Audio (HAL output units with
 small device buffers) and talk to the model server over a Unix socket; the
-messages are described at the top of `haru_mlx/native.py`. Input devices that
+messages are described at the top of `haru_mlx/haru_server.py`. Input devices that
 do not run at 48 kHz are resampled in the client; output runs at 48 kHz.
 
 Both clients measure the reply latency on the audio clock, from the last

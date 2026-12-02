@@ -28,7 +28,7 @@ final class ServerLauncher {
                  onFailure: @escaping (String) -> Void) {
         stop()
         DispatchQueue.global().async {
-            let pattern = "haru_mlx.native"
+            let pattern = "haru_mlx.haru_server"
             Self.run("/usr/bin/pkill", ["-f", pattern])
             for _ in 0..<100 where Self.run("/usr/bin/pgrep", ["-f", pattern]) == 0 { usleep(100_000) }
             DispatchQueue.main.async {
@@ -56,7 +56,7 @@ final class ServerLauncher {
         ready = false
         let p = Process()
         p.executableURL = URL(fileURLWithPath: python)
-        p.arguments = ["-m", "haru_mlx.native", "--socket", socket] + arguments
+        p.arguments = ["-m", "haru_mlx.haru_server", "--socket", socket] + arguments
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
         p.environment = env
@@ -93,7 +93,7 @@ final class ServerLauncher {
         do {
             try p.run()
             process = p
-            onLog("$ \(python) -m haru_mlx.native \(arguments.joined(separator: " "))")
+            onLog("$ \(python) -m haru_mlx.haru_server \(arguments.joined(separator: " "))")
         } catch {
             onFailure(t("error.launch", ["error": error.localizedDescription]) + "\nPython: \(python)")
         }
