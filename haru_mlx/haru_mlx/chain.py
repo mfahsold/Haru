@@ -867,8 +867,12 @@ def serve_forever(path: str) -> None:
     listener.listen(1)
     server = ChainServer(path)
     import signal as _signal
-    for _sig in (_signal.SIGTERM, _signal.SIGINT):
-        _signal.signal(_sig, lambda num, frame: _release_grant_on_signal(server, num, frame))
+    import threading as _threading
+    if _threading.current_thread() is _threading.main_thread():
+        # a library caller running the server on a worker thread gets the
+        # socket without the signal rights (ValueError guard, probe runs)
+        for _sig in (_signal.SIGTERM, _signal.SIGINT):
+            _signal.signal(_sig, lambda num, frame: _release_grant_on_signal(server, num, frame))
     logger.info("chain listening on %s (brain %s via %s, ear %s)",
                 path, server.model, server.chat_url, server.asr_mode)
     if server.asr_mode == "local":
