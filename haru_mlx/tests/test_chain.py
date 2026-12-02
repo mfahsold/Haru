@@ -92,6 +92,18 @@ class ToolIntentTests(unittest.TestCase):
     def test_plain_greeting_forces_nothing(self):
         self.assertEqual(self.server._forced_tool("guten morgen"), "")
 
+    def test_power_beats_web_for_energy_question(self):
+        self.assertEqual(self.server._forced_tool("wie viel überschuss haben wir"),
+                         "power_status")
+        self.assertEqual(self.server._forced_tool("wie viele einwohner hat hamburg"),
+                         "web_search")
+
+    def test_kitchen_word_is_a_search_word(self):
+        self.assertEqual(chain.search_query("  Balkonsola  800 Watt Einspeisu "),
+                         "Balkonkraftwerk 800 Watt Einspeisung")
+        self.assertEqual(chain.search_query("Balkonkraftwerk 800 Watt"),
+                         "Balkonkraftwerk 800 Watt")
+
     def test_spoken_text_strips_emoji_and_markdown(self):
         raw = "Gemerkt! 🍅📝 **wichtig** _hier_"
         clean = chain.ChainServer.spoken_text(raw)
@@ -139,6 +151,41 @@ class FieldBugRegressionTests(unittest.TestCase):
             "welche aufgaben kannst du denn schon übernehmen"))
         self.assertFalse(self.server._is_capability_question(
             "such im web wer kanzler ist"))
+
+    def test_elliptical_internet_request_reaches_the_tool(self):
+        # field bug: "Kannst du etwas im Internet?" was treated as smalltalk
+        # and the model could only ANNOUNCE a search it never made
+        for text in (
+            "ja. ich muss ihm mal was sagen. kannst du etwas im internet?",
+            "kannst du was im internet?",
+            "kannst du im internet nach informationen zur balkonsola suchen?",
+            "könntest du das im netz rausfinden?",
+            "kannst du mir im web was suchen?",
+        ):
+            self.assertTrue(self.server._is_web_request(text), text)
+            self.assertEqual(self.server._tool_for_turn(text), "web_search", text)
+
+    def test_real_capability_question_stays_cheap(self):
+        for text in (
+            "kannst du im internet recherchieren?",
+            "kannst du im netz suchen?",
+            "was kannst du im internet?",
+            "kannst du mir im internet helfen?",
+        ):
+            self.assertTrue(self.server._is_web_request(text) is False, text)
+            self.assertEqual(self.server._tool_for_turn(text), "", text)
+
+    def test_actual_search_order_is_not_a_capability_question(self):
+        self.assertEqual(self.server._tool_for_turn(
+            "kannst du im internet nach balkonsola 800 watt suchen"),
+            "web_search")
+        self.assertFalse(self.server._is_capability_question(
+            "such im internet nach dem wetter"))
+
+    def test_forced_tool_after_internet_capability_phrase(self):
+        self.assertEqual(self.server._tool_for_turn(
+            "ja. ich muss ihm mal was sagen. kannst du etwas im internet?"),
+            "web_search")
 
     def test_polite_order_beats_capability_guard(self):
         # field lesson: "Kannst du dir merken…" is an ORDER, not smalltalk
@@ -217,3 +264,66 @@ class SessionRobustnessTests(unittest.TestCase):
             server._stream_round(None, {"model": "probe", "messages": [],
                                        "temperature": 0.0}, rounds, [0], 0.0)
         self.assertEqual(captured["temperature"], 0.0)
+
+    def test_tool_round_does_not_speak_the_announcement(self):
+        import io, json
+        from unittest import mock
+        call = {"id": "x", "type": "function", "function": {
+            "name": "web_search", "arguments": "{\"query\": \"Balkonsola\"}"}}
+        body = {"choices": [{"message": {
+            "content": "Gerne! Ich suche im Internet.", "tool_calls": [call]}}]}
+        class FakeResponse(io.BytesIO):
+            headers = {"Content-Type": "application/json"}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+        spoken = []
+        server = chain.ChainServer("/unused")
+        server.say = lambda conn, text, *args: spoken.append(text)
+        rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(json.dumps(body).encode())):
+            content, calls = server._stream_round(
+                None, {"tool_choice": {"type": "function",
+                                       "function": {"name": "web_search"}}},
+                rounds, [0], 0.0)
+        self.assertIn("Ich suche", content)
+        self.assertEqual(calls[0]["function"]["name"], "web_search")
+        self.assertEqual(spoken, [])
+
+    def test_web_capability_does_not_leak_tool_names_into_speech(self):
+        spoken = []
+        server = chain.ChainServer("/unused")
+        server.say = lambda conn, text, *args: spoken.append(text)
+        answer, _ = server.think_speak(None, "Kannst du im Internet recherchieren?", 0.0)
+        self.assertEqual(answer, "Ja, ich kann im Internet suchen. Was möchtest du wissen?")
+        self.assertEqual(spoken, [answer])
+        self.assertNotIn("web_search", answer)
+
+    def test_streaming_tool_round_holds_its_announcement(self):
+        import io
+        from unittest import mock
+        events = [
+            b'data: {"choices":[{"delta":{"content":"Gerne! "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"Ich suche.",'
+            b'"tool_calls":[{"index":0,"id":"x","function":'
+            b'{"name":"web_search","arguments":"{}"}}]}}]}\n',
+            b'data: [DONE]\n',
+        ]
+        class FakeResponse(io.BytesIO):
+            headers = {"Content-Type": "text/event-stream"}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+        spoken = []
+        server = chain.ChainServer("/unused")
+        server.say = lambda conn, text, *args: spoken.append(text)
+        rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(b"".join(events))):
+            content, calls = server._stream_round(
+                None, {"tool_choice": {"type": "function",
+                                       "function": {"name": "web_search"}}},
+                rounds, [0], 0.0)
+        self.assertIn("Ich suche", content)
+        self.assertEqual(calls[0]["function"]["name"], "web_search")
+        self.assertEqual(rounds["buf"], "")
+        self.assertEqual(spoken, [])

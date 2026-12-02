@@ -76,7 +76,8 @@ PERSONA = os.environ.get("CHAIN_PERSONA") or (
     "suchst im Web und fragst das Tor nach der Energie — und du rufst die "
     "Werkzeuge wirklich auf, die du erwähnst. Sprich nur über Wissen und "
     "Werkzeugergebnisse, die wirklich vorliegen: ohne Werkzeugaufruf hat keine "
-    "Recherche stattgefunden, auch wenn du die Antwort weißt."
+    "Recherche stattgefunden, auch wenn du die Antwort weißt. Kündige keine "
+    "Werkzeugaufrufe an; rufe sie auf."
 )
 
 
@@ -143,6 +144,20 @@ def get_json(url: str, timeout: float = 15.0) -> dict:
         return json.loads(response.read() or b"{}")
 
 
+def search_query(query: str) -> str:
+    """ASR and kitchen German are not search syntax.
+
+    "Balkonsola" is what a microphone (or a hurried human) says; the index
+    knows "Balkonkraftwerk". Keep the model's words otherwise — this is a
+    spelling correction, not a second search engine.
+    """
+    text = " ".join(str(query or "").split())
+    text = re.sub(r"\bbalkonsola(?:r)?\b", "Balkonkraftwerk", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"\beinspeisu\b", "Einspeisung", text, flags=re.IGNORECASE)
+    return text
+
+
 def web_search(query: str, max_results: int = 5) -> str:
     """Bing's RSS output (`format=rss`) — real XML, no HTML scraping, no API
     key. DuckDuckGo turned to a 202-challenge page for non-JS clients
@@ -150,6 +165,9 @@ def web_search(query: str, max_results: int = 5) -> str:
     reading a public search feed with a GET is neither cloud nor fallback.
     The results are the web's words, not the model's, which is the point."""
     import xml.etree.ElementTree as ET
+    query = search_query(query)
+    if not query:
+        return "kein suchbegriff"
     url = ("https://www.bing.com/search?q=" + urllib.parse.quote_plus(query)
            + "&format=rss&mkt=de-DE&setlang=de&cc=DE&count=10")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -646,20 +664,33 @@ class ChainServer:
     INTENT_TOOLS = (
         (("notiz", "schreib in", "schreib mir", "notier"), "note_write"),
         (("merk dir", "merke dir", "vergiss nicht", "gedaechtnis", "gedächtnis"), "memory_save"),
-        (("such", "recherch", "googl", "aktuell", "nachricht", "wer ist", "was ist los",
-          "wie viele", "wieviel", "wie viel"), "web_search"),
+        # power before web: "wie viel Überschuss" is a meter question,
+        # even though "wie viel" also occurs in web questions.
         (("überschuss", "uberschuss", "sonne", "watt", "kwh", "akku", "energie",
           "freigabe", "wie lange", "pv", "netz"), "power_status"),
+        (("such", "recherch", "googl", "aktuell", "nachricht", "wer ist", "was ist los",
+          "wie viele", "wieviel", "wie viel"), "web_search"),
     )
 
     CAPABILITY_QUESTION = re.compile(
         r"\b(kannst du|koennen sie|können sie|was kannst|welche aufgaben|"
         r"welche werkzeuge|bist du in der lage)\b")
+    WEB_REQUEST_MODAL = re.compile(
+        r"\b(kannst du|kannste|koenntest du|könntest du|wuerdest du|würdest du|"
+        r"koennen sie|können sie)\b")
+    WEB_PLACE = re.compile(r"\b(internet|web|netz)\b")
+    # "etwas/was", a named topic after "nach", or explicit information.
+    # "kannst du im Internet recherchieren?" has none: it asks about a
+    # capability. "kannst du etwas im Internet?" is an elliptical ORDER,
+    # even though the verb fell off the end (field case, 2026-12-02).
+    WEB_REQUEST_OBJECT = re.compile(
+        r"\b(etwas|was|infos?|informationen|das|dies|jenes|"
+        r"nach\s+\S+|herausfinden|rausfinden)\b")
 
     # Two tiers, learned the field way (2026-12-02): Germans phrase orders
     # as questions — "Kannst du dir merken, dass…" is an ORDER, while
     # "Kannst du im Internet recherchieren?" is small talk about abilities.
-    # Tier 1 wins over the modal guard; tier 2 verbs lose to it.
+    # Tier 1 wins over the modal guard; a concrete web request is tier 1 too.
     STRONG_INTENTS = (
         (("merk dir", "dir merken", "merke dir", "vergiss nicht", "behalt",
           "ins gedächtnis", "ins gedaechtnis"), "memory_save"),
@@ -669,6 +700,33 @@ class ChainServer:
     @classmethod
     def _is_capability_question(cls, lowered: str) -> bool:
         return bool(cls.CAPABILITY_QUESTION.search(lowered))
+
+    @classmethod
+    def _is_web_request(cls, lowered: str) -> bool:
+        """A modal internet phrase is only a capability question until it
+        names the thing to do/find. This distinction keeps "kannst du im
+        Internet recherchieren?" cheap and lets "kannst du etwas im
+        Internet?" actually reach the tool."""
+        if not cls.WEB_REQUEST_MODAL.search(lowered):
+            return False
+        if not cls.WEB_PLACE.search(lowered):
+            return False
+        if re.match(r"^\s*was\s+kannst\b", lowered):
+            return False
+        return bool(cls.WEB_REQUEST_OBJECT.search(lowered))
+
+    def _tool_for_turn(self, lowered: str) -> str:
+        forced = next((tool for verbs, tool in self.STRONG_INTENTS
+                       if any(v in lowered for v in verbs)), "")
+        if forced:
+            return forced
+        if self._is_web_request(lowered):
+            return "web_search"
+        if self._is_capability_question(lowered):
+            # "Kannst du im Internet recherchieren?" asks about abilities.
+            # No forced search, and the answer must not claim one is running.
+            return ""
+        return self._forced_tool(lowered)
 
     def _should_drop_duplicate(self, heard, now):
         """Reverb and queue backlogs hand the same sentence in several pieces
@@ -696,20 +754,36 @@ class ChainServer:
             messages.append({"role": speaker, "content": words})
         messages.append({"role": "user", "content": heard})
         lowered = heard.lower()
-        forced = next((tool for verbs, tool in self.STRONG_INTENTS
-                       if any(v in lowered for v in verbs)), "")
-        if not forced and not self._is_capability_question(lowered):
-            forced = self._forced_tool(lowered)
-        if self._is_capability_question(lowered) and not forced:
+        forced = self._tool_for_turn(lowered)
+        capability_only = self._is_capability_question(lowered) and not forced
+        if capability_only and self.WEB_PLACE.search(lowered):
+            # Small models turn this into the literal text "web_search",
+            # which a TTS then reads as "web underscore search". The answer
+            # is a fact about the chain, not a generation task.
+            answer = "Ja, ich kann im Internet suchen. Was möchtest du wissen?"
+            rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
+            counter = [0]
+            self.say(conn, answer, rounds, counter, t_start)
+            return answer, rounds["first_audio"]
+        if capability_only:
             # "Kannst du im Internet recherchieren?" asks about abilities,
             # not for a search. A forced tool there costs 45 s and lies.
+            # Some chat templates reject a second system turn, especially
+            # after the user turn. Put the instruction into the one system
+            # prompt that is already at the front.
+            messages[0]["content"] += (
+                "\n\nDas ist eine Frage nach deinen Fähigkeiten. Antworte "
+                "kurz, was du grundsätzlich kannst, ohne ein Werkzeug "
+                "aufzurufen oder anzukündigen.")
             body = {"model": self.model, "messages": messages,
                     "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320")),
-                    "temperature": float(os.environ.get("CHAIN_TEMPERATURE", "0.0"))}
+                    "temperature": float(os.environ.get("CHAIN_TEMPERATURE", "0.0")),
+                    "stream": True}
         else:
             body = {"model": self.model, "messages": messages,
                     "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320")),
                     "temperature": float(os.environ.get("CHAIN_TEMPERATURE", "0.0")),
+                    "stream": True,
                     "tools": TOOL_SCHEMAS,
                     "tool_choice": ({"type": "function", "function": {"name": forced}}
                                     if forced else "auto")}
@@ -760,11 +834,20 @@ class ChainServer:
                 obj = json.loads(response.read())
                 message = (obj.get("choices") or [{}])[0].get("message") or {}
                 text = (message.get("content") or "")
-                if text:
+                calls = message.get("tool_calls") or []
+                # a tool-choice round may carry "Gerne, ich suche …" beside
+                # the real call. Speaking it before the filler produces two
+                # competing announcements; only the tool round is silent.
+                if text and not calls:
                     self.say(conn, text, rounds, counter, t_start)
-                return text, message.get("tool_calls") or []
+                return text, calls
             parts = []
             by_index = {}
+            # A forced tool can be followed by a natural sentence in the
+            # same response. Hold that text back until we know whether this
+            # round actually called a tool; otherwise the mouth would promise
+            # a search before the tool has even run.
+            hold_text = isinstance(body.get("tool_choice"), dict)
             for raw in response:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
@@ -780,8 +863,9 @@ class ChainServer:
                 frag = delta.get("content")
                 if frag:
                     parts.append(frag)
-                    rounds["buf"] += frag
-                    self.pump_sentences(conn, rounds, counter, t_start, final=False)
+                    if not hold_text:
+                        rounds["buf"] += frag
+                        self.pump_sentences(conn, rounds, counter, t_start, final=False)
                 for call in delta.get("tool_calls") or []:
                     slot = by_index.setdefault(call.get("index", 0),
                                                {"id": "", "type": "function",
@@ -793,6 +877,8 @@ class ChainServer:
                         slot["function"]["name"] += fn["name"]
                     if fn.get("arguments"):
                         slot["function"]["arguments"] += fn["arguments"]
+            if hold_text and not by_index:
+                rounds["buf"] += "".join(parts)
             self.pump_sentences(conn, rounds, counter, t_start, final=True)
         return "".join(parts), [by_index[k] for k in sorted(by_index)]
 

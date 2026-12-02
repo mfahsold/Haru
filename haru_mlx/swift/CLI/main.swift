@@ -64,7 +64,7 @@ final class LiveView {
     private var replaceOnNextUser = false
     private var replaceOnNextReply = false
     private let width = 76  // a fixed wrap width: no terminal size without C varargs
-    /// Last lines shown for ``haru:`` so a long answer scrolls without losing it.
+    /// Last lines shown for the Günther reply.
     private let replyMaxLines = 4
     /// Lines shown for ``du:``; longer transcripts are cut with ``...``.
     private let userMaxLines = 2
@@ -122,7 +122,7 @@ final class LiveView {
         if reply.contains(where: { !$0.isWhitespace }) {
             let wrapped = wrap(reply, margin: replyIndent.count)
             let shown = Array(wrapped.suffix(replyMaxLines))
-            lines.append("haru:" + replyIndent + shown[0])
+            lines.append("günther:" + replyIndent + shown[0])
             for line in shown.dropFirst() { lines.append(replyIndent + line) }
         }
         lines.append(status)
@@ -133,7 +133,7 @@ final class LiveView {
 
     /// Wraps `text` so each line is at most ``width`` characters, leaving
     /// ``margin`` characters of slack on every line (the caller prepends the
-    /// ``du:`` / ``haru:`` prefix to the first line).
+    /// ``du:`` / ``günther:`` prefix to the first line).
     private func wrap(_ text: String, margin: Int) -> [String] {
         let limit = max(1, width - margin)
         var lines: [String] = []
@@ -188,7 +188,7 @@ handshake.signal()
 // A gated server may announce the power verdict before HELLO.
 while kind != Message.hello.rawValue {
     if kind == Message.grant.rawValue {
-        FileHandle.standardError.write(("gate: " + grantLine(decodeJSON(payload)) + "\n").data(using: .utf8)!)
+        FileHandle.standardError.write(("fluxibri: " + grantLine(decodeJSON(payload)) + "\n").data(using: .utf8)!)
     } else if kind == Message.error.rawValue {
         fail("server: \(decodeJSON(payload)["message"] ?? "error")")
     }
@@ -237,11 +237,11 @@ func grantLine(_ note: [String: Any]) -> String {
     switch note["state"] as? String {
     case "granted":
         let minutes = max(1, ((note["seconds_left"] as? Int) ?? 0) / 60)
-        return "\u{2600} Sonne: " + String(minutes) + " min Freigabe"
+        return "\u{2600} fluxibri: " + String(minutes) + " min Gesprächszeit"
     case "refused", "revoked":
-        return "\u{26a0} Gate: " + (note["reason"] as? String ?? "kein \"\u{00dc}berschuss\"")
+        return "\u{26a0} fluxibri: " + (note["reason"] as? String ?? "kein \"\u{00dc}berschuss\"")
     default:
-        return "Gate: \(note["state"] ?? "?")"
+        return "fluxibri: \(note["state"] ?? "?")"
     }
 }
 
@@ -279,11 +279,12 @@ Thread.detachNewThread {
 
 do { try audio.start() } catch { fail("\(error)") }
 FileHandle.standardError.write("""
-    input: \(inDevice.name) (\(Int(inDevice.rate)) Hz) | output: \(outDevice.name) (\(Int(outDevice.rate)) Hz) \
-    | buffers in/out \(String(format: "%.1f/%.1f", audio.inputBufferMs, audio.outputBufferMs)) ms \
-    | device latency in/out \(Int(audio.inLatency * 1000))/\(Int(audio.outLatency * 1000)) ms \
-    | margin \(Int(audio.marginMs)) ms | lead \(Int(audio.lead * 1000)) ms (step \(Int(stepMs)) ms)\(options.halfDuplex ? " | half-duplex: you speak first, Haru answers, then it listens again" : " | full-duplex"). \
-    Talk now (Ctrl+C to stop).\n\n
+    Mikrofon: \(inDevice.name) (\(Int(inDevice.rate)) Hz)
+    Ausgabe:  \(outDevice.name) (\(Int(outDevice.rate)) Hz) \
+    | Puffer: \(String(format: "%.1f/%.1f", audio.inputBufferMs, audio.outputBufferMs)) ms | Gerätelatenz: \(Int(audio.inLatency * 1000))/\(Int(audio.outLatency * 1000)) ms \
+    | Takt: \(Int(stepMs)) ms | Vorlauf: \(Int(audio.lead * 1000)) ms | Reserve: \(Int(audio.marginMs)) ms \
+    | Modus: \(options.halfDuplex ? "abwechselnd — du sprichst zuerst, Günther antwortet" : "gleichzeitig — Günther und du"). \
+    Jetzt sprechen (Ctrl+C beendet).\n\n
     """.data(using: .utf8)!)
 // Status: what the client is doing with the audio right now, redrawn 7 times a second.
 Thread.detachNewThread {
@@ -302,13 +303,13 @@ Thread.detachNewThread {
         previous = turn
         var label: String
         if !options.halfDuplex {
-            label = "Vollduplex: Haru und du gleichzeitig"
+            label = "gleichzeitig: Günther und du"
         } else {
             switch turn {
-            case .listening: label = "bereit: sprich, Haru hört zu"
+            case .listening: label = "bereit: sprich, Günther hört zu"
             case .user: label = "du sprichst"
-            case .waiting: label = "du bist still, Haru antwortet"
-            case .model: label = "Haru spricht (Mikrofon stumm)"
+            case .waiting: label = "du bist still, Günther antwortet"
+            case .model: label = "Günther spricht (Mikrofon stumm)"
             }
         }
         view.setStatus("● \(label)   Mikrofon \(meter)")
