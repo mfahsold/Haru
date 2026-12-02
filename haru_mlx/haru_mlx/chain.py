@@ -727,6 +727,13 @@ class ChainServer:
                 except ValueError:
                     args = {}
                 names.append(function.get("name", "?"))
+                if function.get("name") in ("web_search", "web_fetch"):
+                    # seconds of silence on a VOICE channel read as a crash.
+                    # The Swift client ignores TOOL_CALL frames (it never
+                    # learned type 6), so the honest signal is a short
+                    # spoken one — filler stays OUT of rounds["text"], it
+                    # is stage direction, not the answer.
+                    self.say(conn, "Ich schaue kurz im Netz.", rounds, counter, t_start)
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                                  "content": self.run_tool(function.get("name", ""), args)})
             logger.info("tools: %s", ", ".join(names))
