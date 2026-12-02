@@ -33,7 +33,14 @@ class Grant:
     """One live voice session. ``seconds_left`` is the gate's word, not ours."""
 
     def __init__(self, gate_url: str, model: str, timeout: float = 5.0):
-        self.gate_url = gate_url.rstrip("/")
+        base = gate_url.rstrip("/")
+        # GATE_URL is historically the BASE (…:8091) — chain appends /v1 to
+        # the chat path itself; a caller (my probe, 2026-12-02) handed
+        # ".../v1" here and the grant POSTed /v1/v1/session into a 404.
+        # Accept both spellings.
+        if base.endswith("/v1"):
+            base = base[:-3].rstrip("/")
+        self.gate_url = base
         self.model = model
         self.timeout = timeout
         self.grant_id = ""

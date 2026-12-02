@@ -820,6 +820,12 @@ class ChainServer:
         if not text or not re.search(r"[0-9A-Za-zÄÖÜäöüß]", text):
             return                                  # nothing a mouth can say
         prefix = b" " if rounds["said"] else b""
+        # the mouth delivered it — the ANSWER must learn it too: rounds["text"]
+        # feeds history, the echo window and the turn log. The streaming
+        # rewrite leaked this (probe 2026-12-02: audio played, the returned
+        # answer stayed '', context died silently for a whole session).
+        rounds["text"] = (rounds["text"] + " " + text) if rounds["said"] else text
+        rounds["said"] = True
         self.send(conn, TEXT, prefix + text.encode("utf-8"))
         raw = post_bytes(self.tts_url,
                          json.dumps({"text": text, "voice": self.voice}).encode("utf-8"),
@@ -837,7 +843,6 @@ class ChainServer:
             if rounds["first_audio"] is None:
                 rounds["first_audio"] = time.monotonic() - t_start
             time.sleep(SEND_PACE)
-        rounds["said"] = True
 
 
 def _release_grant_on_signal(server, signum, frame):
