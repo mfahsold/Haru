@@ -1,7 +1,80 @@
-chain 2026-12-01 22:01:45,322 INFO chain listening on /var/folders/h8/831fxhfd4x1dst4hfgj2g91w0000gn/T//voice.sock (brain jetson:bonsai-9b via http://127.0.0.1:8091/v1/chat/completions)
-chain 2026-12-01 22:01:45,554 INFO start: b'{"speak_first":false}'
-chain 2026-12-01 22:01:45,570 INFO gate: granted for 599 s (chain)
-chain 2026-12-01 22:02:00,744 INFO turn: asr 2.52s brain 1.95s tts 1.53s
-chain 2026-12-01 22:02:16,385 INFO turn: asr 1.02s brain 3.73s tts 4.07s
-chain 2026-12-01 22:02:40,334 INFO turn: asr 1.47s brain 4.10s tts 4.57s
-chain 2026-12-01 22:02:49,960 INFO session ended
+chain 2026-12-02 09:19:39,842 INFO chain listening on /var/folders/h8/831fxhfd4x1dst4hfgj2g91w0000gn/T//voice.sock (brain jetson:bonsai-9b via http://127.0.0.1:8091/v1/chat/completions, ear local)
+chain 2026-12-02 09:19:39,848 INFO start: b'{"speak_first":false}'
+chain 2026-12-02 09:19:39,864 INFO gate: granted for 119 s (chain)
+asr_worker: warm-up 2.08 s
+chain 2026-12-02 09:19:53,957 INFO turn: asr 1.56s first-audio 3.52s total 5.10s
+chain 2026-12-02 09:20:16,151 INFO tools: web_search
+chain 2026-12-02 09:20:26,068 INFO tools: note_list
+chain 2026-12-02 09:20:41,411 INFO tools: note_write
+chain 2026-12-02 09:20:50,223 INFO tools: note_write
+chain 2026-12-02 09:20:50,223 INFO turn: asr 1.75s first-audio 7.71s total 45.34s
+chain 2026-12-02 09:21:05,467 INFO tools: web_search
+chain 2026-12-02 09:21:21,218 INFO tools: memory_save
+chain 2026-12-02 09:21:33,410 INFO tools: memory_search
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/chain.py", line 817, in <module>
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/asr_worker.py", line 155, in <module>
+    sys.exit(main())
+             ^^^^^^
+    main()  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/asr_worker.py", line 137, in main
+
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/chain.py", line 813, in main
+    head = read_exactly(stdin, 4)
+           ^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/asr_worker.py", line 50, in read_exactly
+    serve_forever(path)
+    chunk = stream.read(count - len(buf))
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/chain.py", line 802, in serve_forever
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyboardInterrupt
+    server.serve_client(conn)
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/chain.py", line 479, in serve_client
+    if not self.handle_utterance(conn, payload, grant):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/chain.py", line 523, in handle_utterance
+    answer, first_audio = self.think_speak(conn, heard, t1)
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/chain.py", line 663, in think_speak
+    content, calls = self._stream_round(conn, body, rounds, counter, t_start)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/chain.py", line 690, in _stream_round
+    with urllib.request.urlopen(request, timeout=90.0) as response:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/urllib/request.py", line 215, in urlopen
+    return opener.open(url, data, timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/urllib/request.py", line 515, in open
+    response = self._open(req, data)
+               ^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/urllib/request.py", line 532, in _open
+    result = self._call_chain(self.handle_open, protocol, protocol +
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/urllib/request.py", line 1386, in http_open
+    return self.do_open(http.client.HTTPConnection, req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/urllib/request.py", line 1361, in do_open
+    r = h.getresponse()
+        ^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/http/client.py", line 1478, in getresponse
+    response.begin()
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/http/client.py", line 343, in begin
+    version, status, reason = self._read_status()
+                              ^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/http/client.py", line 304, in _read_status
+    line = str(self.fp.readline(_MAXLINE + 1), "iso-8859-1")
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/.local/share/uv/python/cpython-3.12.16-macos-aarch64-none/lib/python3.12/socket.py", line 720, in readinto
+    return self._sock.recv_into(b)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/chain.py", line 791, in <lambda>
+    _signal.signal(_sig, lambda num, frame: _release_grant_on_signal(server, num, frame))
+                                            ^^^^^^^^^^^^^^^^^^^^^^^^
+NameError: name '_release_grant_on_signal' is not defined

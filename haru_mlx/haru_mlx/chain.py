@@ -71,7 +71,10 @@ PERSONA = os.environ.get("CHAIN_PERSONA") or (
     "und in ein bis zwei kurzen Sätzen. Wenn jemand dich bittet, etwas zu "
     "merken, nachzuschlagen, zu suchen oder zu notieren, rufe WIRKLICH das "
     "passende Werkzeug auf, bevor du antwortest — ein versprochenes Merken "
-    "ohne Werkzeugaufruf ist ein verlorenes Gedächtnis."
+    "ohne Werkzeugaufruf ist ein verlorenes Gedächtnis. Gefragt nach deinen "
+    "Fähigkeiten: du hörst zu, merkst dir Dinge, schreibst und liest Notizen, "
+    "suchst im Web und fragst das Tor nach der Energie — und du rufst die "
+    "Werkzeuge wirklich auf, die du erwähnst."
 )
 
 
@@ -415,6 +418,7 @@ class ChainServer:
         self._memory = None
         self.history = []          # (user, assistant) pairs of THIS session
         self.active_grant = None   # what a SIGTERM still owes the gate
+        self._last_answered = None  # (transcript, monotonic) for the echo window
 
     # -- framing ----------------------------------------------------------
     def send(self, conn: socket.socket, kind: int, payload: bytes) -> None:
@@ -515,6 +519,10 @@ class ChainServer:
             logger.info("turn dropped: worker heard no words (%.2fs, %d KB)",
                         time.monotonic() - t0, len(raw) // 1024)
             return True
+        if self._should_drop_duplicate(heard, time.monotonic()):
+            logger.info("turn dropped: echo of an answered sentence (%.1fs)",
+                        time.monotonic() - t0)
+            return True
         self.send(conn, TRANSCRIPT, heard.encode("utf-8"))
         t_asr = time.monotonic() - t0
 
@@ -528,6 +536,7 @@ class ChainServer:
             self.send_json(conn, ERROR, {"reason": "brain", "message": "Der Kopf ist gerade nicht zu erreichen."})
             return True
         if answer:
+            self._last_answered = (heard, time.monotonic())
             self.history.append(("user", heard))
             self.history.append(("assistant", answer))
         logger.info("turn: asr %.2fs first-audio %.2fs total %.2fs",
@@ -634,6 +643,32 @@ class ChainServer:
           "freigabe", "wie lange", "pv", "netz"), "power_status"),
     )
 
+    CAPABILITY_QUESTION = re.compile(
+        r"\b(kannst du|koennen sie|können sie|was kannst|welche aufgaben|"
+        r"welche werkzeuge|bist du in der lage)\b")
+
+    # Two tiers, learned the field way (2026-12-02): Germans phrase orders
+    # as questions — "Kannst du dir merken, dass…" is an ORDER, while
+    # "Kannst du im Internet recherchieren?" is small talk about abilities.
+    # Tier 1 wins over the modal guard; tier 2 verbs lose to it.
+    STRONG_INTENTS = (
+        (("merk dir", "dir merken", "merke dir", "vergiss nicht", "behalt",
+          "ins gedächtnis", "ins gedaechtnis"), "memory_save"),
+        (("notiz", "notier", "schreib mir", "schreib in"), "note_write"),
+    )
+
+    @classmethod
+    def _is_capability_question(cls, lowered: str) -> bool:
+        return bool(cls.CAPABILITY_QUESTION.search(lowered))
+
+    def _should_drop_duplicate(self, heard, now):
+        """Reverb and queue backlogs hand the same sentence in several pieces
+        (live: one question, four turns, 45 s each). A same-text repeat
+        inside 10 s of having ANSWERED that text is an echo, not a re-ask.
+        """
+        last = getattr(self, "_last_answered", None)
+        return bool(last) and heard == last[0] and (now - last[1]) < 10.0
+
     def _forced_tool(self, lowered: str) -> str:
         for verbs, tool in self.INTENT_TOOLS:
             if any(verb in lowered for verb in verbs):
@@ -651,12 +686,22 @@ class ChainServer:
         for speaker, words in self.history[-8:]:
             messages.append({"role": speaker, "content": words})
         messages.append({"role": "user", "content": heard})
-        forced = self._forced_tool(heard.lower())
-        body = {"model": self.model, "messages": messages,
-                "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320")),
-                "tools": TOOL_SCHEMAS,
-                "tool_choice": ({"type": "function", "function": {"name": forced}}
-                                if forced else "auto")}
+        lowered = heard.lower()
+        forced = next((tool for verbs, tool in self.STRONG_INTENTS
+                       if any(v in lowered for v in verbs)), "")
+        if not forced and not self._is_capability_question(lowered):
+            forced = self._forced_tool(lowered)
+        if self._is_capability_question(lowered) and not forced:
+            # "Kannst du im Internet recherchieren?" asks about abilities,
+            # not for a search. A forced tool there costs 45 s and lies.
+            body = {"model": self.model, "messages": messages,
+                    "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320"))}
+        else:
+            body = {"model": self.model, "messages": messages,
+                    "max_tokens": int(os.environ.get("CHAIN_MAX_TOKENS", "320")),
+                    "tools": TOOL_SCHEMAS,
+                    "tool_choice": ({"type": "function", "function": {"name": forced}}
+                                    if forced else "auto")}
         rounds = {"buf": "", "text": "", "said": False, "first_audio": None}
         counter = [0]
         for _round in range(4):
@@ -665,8 +710,7 @@ class ChainServer:
                 return rounds["text"].strip(), rounds["first_audio"]
             messages.append({"role": "assistant", "content": content or None,
                              "tool_calls": calls})
-            # after a tool came back the model tends to hold speeches; the
-            # voice budget for the final sentence is deliberately small
+            # the voice budget for the final sentence stays deliberately small
             body["max_tokens"] = min(int(body["max_tokens"]), 160)
             names = []
             for call in calls:
@@ -679,6 +723,11 @@ class ChainServer:
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                                  "content": self.run_tool(function.get("name", ""), args)})
             logger.info("tools: %s", ", ".join(names))
+            # the tool menu CLOSES after its round: field-tested, a 9b left
+            # in "auto" went note_list→note_write→note_write through an
+            # internet question — 45 s of tool shopping on a voice channel.
+            body.pop("tools", None)
+            body.pop("tool_choice", None)
         return rounds["text"].strip(), rounds["first_audio"]
 
     def _stream_round(self, conn, body: dict, rounds: dict, counter: list, t_start):
@@ -775,6 +824,18 @@ class ChainServer:
                 rounds["first_audio"] = time.monotonic() - t_start
             time.sleep(SEND_PACE)
         rounds["said"] = True
+
+
+def _release_grant_on_signal(server, signum, frame):
+    """A killed chain must not steal the household's one voice slot for the
+    grant's whole life — its first deployment proved the need twice: the
+    function had been lost in a refactor and the NameError leaked a grant."""
+    try:
+        if server.active_grant is not None:
+            server.active_grant.end()
+            logger.info("grant released on signal %s", signum)
+    finally:
+        raise SystemExit(0)
 
 
 def serve_forever(path: str) -> None:

@@ -121,6 +121,48 @@ class SentencePumpTests(unittest.TestCase):
         self.assertTrue(pieces[-1].startswith("Weiter"))
 
 
+class FieldBugRegressionTests(unittest.TestCase):
+    """Four bugs one kitchen-sink session found on 2026-12-02 — each had
+    looked fine in scripted tests, so each gets its pinned answer here."""
+
+    def setUp(self):
+        self.server = chain.ChainServer("/unused")
+
+    def test_signal_handler_function_exists(self):
+        # a refactor had deleted it: the NameError leaked the voice grant
+        self.assertTrue(callable(chain._release_grant_on_signal))
+
+    def test_capability_question_is_not_a_search(self):
+        self.assertTrue(self.server._is_capability_question(
+            "kannst du im internet recherchieren günter"))
+        self.assertTrue(self.server._is_capability_question(
+            "welche aufgaben kannst du denn schon übernehmen"))
+        self.assertFalse(self.server._is_capability_question(
+            "such im web wer kanzler ist"))
+
+    def test_polite_order_beats_capability_guard(self):
+        # field lesson: "Kannst du dir merken…" is an ORDER, not smalltalk
+        low = "kannst du dir merken, dass ich testfahrer heiße"
+        forced = next((tool for verbs, tool in chain.ChainServer.STRONG_INTENTS
+                       if any(v in low for v in verbs)), "")
+        self.assertEqual(forced, "memory_save")
+        self.assertTrue(chain.ChainServer._is_capability_question(low))  # guard fires too...
+        # ...and think_speak lets the strong intent win (visible in wiring test)
+
+    def test_capability_beats_forcing_order(self):
+        # "suchen" alone forces; the capability guard in front answers first
+        self.assertEqual(self.server._forced_tool("such im web nach wetter"), "web_search")
+        self.assertTrue(self.server._is_capability_question(
+            "kannst du im netz suchen"))   # think_speak: no tools branch
+
+    def test_echo_window_drops_same_answered_text_only(self):
+        now = 1000.0
+        self.server._last_answered = ("wie viel überschuuss", now)
+        self.assertTrue(self.server._should_drop_duplicate("wie viel überschuuss", now + 3))
+        self.assertFalse(self.server._should_drop_duplicate("wie viel überschuuss", now + 12))
+        self.assertFalse(self.server._should_drop_duplicate("andere frage", now + 3))
+
+
 class FramingTests(unittest.TestCase):
     def test_socketpair_round_trip(self):
         a, b = socket.socketpair()
