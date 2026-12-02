@@ -89,7 +89,7 @@ PERSONA_TOOLS = (
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
         "name": "web_search",
-        "description": "Das Web absuchen (DuckDuckGo). Für aktuelle Nachrichten, Zahlen, Fakten.",
+        "description": "Das Web absuchen (Bing). Für aktuelle Nachrichten, Zahlen, Fakten: konkrete Stichwörter mit Jahreszahl statt Füllwörtern wie 'aktuell' oder 'offen' — die ziehen Bayern-Listen für Hamburg-Fragen.",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string"},
             "max_results": {"type": "integer", "minimum": 1, "maximum": 8}},
@@ -149,7 +149,7 @@ def web_search(query: str, max_results: int = 5) -> str:
     The results are the web's words, not the model's, which is the point."""
     import xml.etree.ElementTree as ET
     url = ("https://www.bing.com/search?q=" + urllib.parse.quote_plus(query)
-           + "&format=rss")
+           + "&format=rss&mkt=de-DE&setlang=de&cc=DE&count=10")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=15.0) as response:
         raw = response.read()
@@ -341,7 +341,11 @@ class LocalEar:
         try:
             self.proc = subprocess.Popen(
                 [sys.executable, "-m", "haru_mlx.asr_worker"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                # Ctrl+C in talk.sh's foreground must not traceback through
+                # the worker's pipes; the parent's exit closes them anyway
+                # (field log 2026-12-02: KeyboardInterrupt dump in the session log)
+                start_new_session=True)
         except OSError as error:
             logger.warning("local ear cannot start (%r); using the Pi", error)
             self.dead = True
@@ -454,7 +458,10 @@ class ChainServer:
     # -- the session ------------------------------------------------------
     def serve_client(self, conn: socket.socket) -> None:
         self.send_json(conn, ASSETS, {})
-        kind, payload = self.read_message(conn) or (0, b"")
+        message = self.read_message(conn)
+        if message is None:
+            return                      # the readiness probe from talk.sh — a health ping, not a client
+        kind, payload = message
         if kind != START:
             logger.warning("expected start, got 0x%02x", kind)
             return
@@ -539,9 +546,9 @@ class ChainServer:
             self._last_answered = (heard, time.monotonic())
             self.history.append(("user", heard))
             self.history.append(("assistant", answer))
-        logger.info("turn: asr %.2fs first-audio %.2fs total %.2fs",
+        logger.info("turn: asr %.2fs first-audio %.2fs total %.2fs | %s",
                     t_asr, first_audio if first_audio is not None else -1,
-                    time.monotonic() - t1)
+                    time.monotonic() - t1, answer[:70].replace("\n", " "))
         return True
 
     # -- tools --------------------------------------------------------------

@@ -1,14 +1,22 @@
-chain 2026-12-02 09:47:26,756 INFO chain listening on /var/folders/h8/831fxhfd4x1dst4hfgj2g91w0000gn/T//voice.sock (brain jetson:bonsai-9b via http://127.0.0.1:8091/v1/chat/completions, ear local)
-chain 2026-12-02 09:47:27,823 WARNING client dropped: BrokenPipeError(32, 'Broken pipe')
-asr_worker: warm-up 1.04 s
+chain 2026-12-02 09:50:15,178 INFO chain listening on /var/folders/h8/831fxhfd4x1dst4hfgj2g91w0000gn/T//voice.sock (brain jetson:bonsai-9b via http://127.0.0.1:8091/v1/chat/completions, ear local)
+chain 2026-12-02 09:50:16,256 WARNING expected start, got 0x00
+chain 2026-12-02 09:50:16,518 INFO start: b'{"speak_first":false}'
+chain 2026-12-02 09:50:16,577 INFO gate: granted for 599 s (chain)
+asr_worker: warm-up 0.82 s
+chain 2026-12-02 09:50:30,327 INFO turn: asr 0.53s first-audio 3.44s total 5.98s
+chain 2026-12-02 09:50:49,582 INFO tools: web_search
+chain 2026-12-02 09:50:57,385 INFO turn: asr 0.71s first-audio 3.98s total 13.21s
 Traceback (most recent call last):
   File "<frozen runpy>", line 198, in _run_module_as_main
   File "<frozen runpy>", line 88, in _run_code
   File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/asr_worker.py", line 155, in <module>
     sys.exit(main())
              ^^^^^^
-  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/asr_worker.py", line 132, in main
-    sys.stdout.flush()
-BrokenPipeError: [Errno 32] Broken pipe
-Exception ignored in: <_io.TextIOWrapper name='<stdout>' mode='w' encoding='utf-8'>
-BrokenPipeError: [Errno 32] Broken pipe
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/asr_worker.py", line 137, in main
+    head = read_exactly(stdin, 4)
+           ^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/matthiasfahsold/Projects/haru-4b/haru_mlx/haru_mlx/asr_worker.py", line 50, in read_exactly
+    chunk = stream.read(count - len(buf))
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyboardInterrupt
+chain 2026-12-02 09:51:03,520 INFO grant released on signal 2
